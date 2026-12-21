@@ -1,0 +1,417 @@
+//! `announce mcp` — MCP stdio server mode.
+//!
+//! Newline-delimited JSON-RPC 2.0 on stdin/stdout. Diagnostics go to stderr
+//! only; stdout carries nothing but JSON-RPC replies. Supported methods:
+//! initialize, notifications/initialized (no reply), ping, tools/list,
+//! tools/call. Unknown methods → -32601; unparseable lines → -32700.
+
+use std::io::{BufRead, Write};
+
+use serde_json::{json, Map, Value};
+
+use crate::{announce_text, stop_playback};
+
+const PROTOCOL_VERSION: &str = "2024-11-05";
+const SERVER_NAME: &str = "announce";
+const TOOL_NAME: &str = "announce";
+const STOP_TOOL_NAME: &str = "stop";
+
+/// One announce tool definition (name, description, JSON-schema input).
+fn tool_definition() -> Value {
+    json!({
+        "name": TOOL_NAME,
+        "description": "Show a message on a freshly opened announcement page in the browser; optionally speak it with Alibaba TTS.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "description": "Message to show on the page"
+                },
+                "voice": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Also speak it with Alibaba TTS"
+                },
+                "background": {
+                    "type": "string",
+                    "description": "Animated CSS background: one of aurora, starfield, bubbles, crt, confetti, pulse-grid, plasma, sunburst, waves, embers (or 1-10). Not used with profile."
+                },
+                "profile": {
+                    "type": "string",
+                    "enum": ["danger", "celebration", "bubbles", "hourglass", "clock", "split-flap", "melt"],
+                    "description": "Show a built-in profile page instead of the generated announcement page: danger (flames, alarm), celebration (fireworks), bubbles (iridescent floating bubbles), hourglass (sand hourglass), clock (ticking clock), split-flap (split-flap display), melt (melting clock). Omit for the generated page."
+                }
+            },
+            "required": ["text"]
+        }
+    })
+}
+
+/// The no-argument `stop` tool definition: end any playback started by
+/// announce (song via afplay, streamed voice via ffplay).
+fn stop_tool_definition() -> Value {
+    json!({
+        "name": STOP_TOOL_NAME,
+        "description": "Stop announce playback (background song or streamed voice) by terminating its player processes.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "required": []
+        }
+    })
+}
+
+fn initialize_result() -> Value {
+    json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "capabilities": { "tools": {} },
+        "serverInfo": {
+            "name": SERVER_NAME,
+            "version": env!("CARGO_PKG_VERSION")
+        }
+    })
+}
+
+fn error_reply(id: Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+fn result_reply(id: Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+/// Handle one parsed JSON-RPC message.
+///
+/// * `Err(reply)` — a reply must be written (result or error).
+/// * `Ok(None)` — a notification (no `id`): consumed silently.
+/// * `Ok(Some(_))` — malformed request that cannot be answered meaningfully
+///   (e.g. an array batch or a non-object): also consumed silently.
+pub fn handle_message(msg: &Value) -> Result<Option<Value>, Value> {
+    let Some(obj) = msg.as_object() else {
+        return Ok(None);
+    };
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    let id = obj.get("id").cloned().unwrap_or(Value::Null);
+    let is_notification = !obj.contains_key("id");
+
+    if is_notification {
+        // notifications/initialized and any other notification: no reply ever.
+        return Ok(None);
+    }
+
+    match method {
+        "initialize" => Err(result_reply(id, initialize_result())),
+        "ping" => Err(result_reply(id, json!({}))),
+        "tools/list" => Err(result_reply(id, json!({ "tools": [tool_definition(), stop_tool_definition()] }))),
+        "tools/call" => match handle_tools_call(obj.get("params")) {
+            Ok(result) => Err(result_reply(id, result)),
+            Err((code, message)) => Err(error_reply(id, code, &message)),
+        },
+        _ => Err(error_reply(id, -32601, &format!("Method not found: {method}"))),
+    }
+}
+
+/// Handle one line of stdin: parse → dispatch → Some(reply) or None (silent).
+pub fn handle_line(line: &str) -> Option<Value> {
+    if line.trim().is_empty() {
+        return None;
+    }
+    let msg: Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(_) => return Some(error_reply(Value::Null, -32700, "Parse error")),
+    };
+    handle_message(&msg).err()
+}
+
+/// tools/call for the `announce` and `stop` tools.
+///
+/// Ok(result) → successful or tool-level-failed call result;
+/// Err((code, message)) → JSON-RPC protocol error (invalid params).
+fn handle_tools_call(params: Option<&Value>) -> Result<Value, (i64, String)> {
+    let name = params
+        .and_then(|p| p.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+
+    match name {
+        TOOL_NAME => handle_announce_call(params),
+        STOP_TOOL_NAME => {
+            let msg = stop_playback();
+            Ok(json!({
+                "content": [{ "type": "text", "text": msg }],
+                "isError": false
+            }))
+        }
+        _ => Ok(json!({
+            "content": [{ "type": "text", "text": format!("unknown tool: {name}") }],
+            "isError": true
+        })),
+    }
+}
+
+/// The existing `announce` tool: open the announcement page, optionally speak.
+fn handle_announce_call(params: Option<&Value>) -> Result<Value, (i64, String)> {
+    let Some(args) = params
+        .and_then(|p| p.get("arguments"))
+        .and_then(Value::as_object)
+        .map(Map::to_owned)
+    else {
+        return Err((-32602, "Invalid params: arguments object required".into()));
+    };
+
+    let Some(text) = args.get("text").and_then(Value::as_str) else {
+        return Err((-32602, "Invalid params: text (string) is required".into()));
+    };
+    let voice = match args.get("voice") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err((-32602, "Invalid params: voice must be a boolean".into()));
+        }
+    };
+    let background = match args.get("background") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => {
+            return Err((-32602, "Invalid params: background must be a string".into()));
+        }
+    };
+
+    let profile = match args.get("profile") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => {
+            return Err((-32602, "Invalid params: profile must be a string".into()));
+        }
+    };
+
+    if let Some(name) = profile {
+        if background.is_some() {
+            return Err((-32602, "Invalid params: background cannot be combined with profile".into()));
+        }
+        // Profiles are resolved and opened by name; unknown names come back as
+        // a tool error that lists the known profiles.
+        let result = crate::announce_profile_text(name, text).and_then(|url| {
+            if voice {
+                crate::speak(text)?;
+            }
+            Ok(url)
+        });
+        return Ok(match result {
+            Ok(url) => json!({ "content": [{ "type": "text", "text": url }], "isError": false }),
+            Err(e) => json!({ "content": [{ "type": "text", "text": e }], "isError": true }),
+        });
+    }
+
+    match announce_text(text, voice, background) {
+        Ok(url) => Ok(json!({
+            "content": [{ "type": "text", "text": url }],
+            "isError": false
+        })),
+        Err(e) => Ok(json!({
+            "content": [{ "type": "text", "text": e }],
+            "isError": true
+        })),
+    }
+}
+
+/// Serve MCP over stdin/stdout until stdin closes. Always exit 0 (a clean
+/// EOF shutdown is success; per-line errors were already reported inline).
+pub fn run() -> i32 {    let stdin = std::io::stdin();
+    let mut out = std::io::stdout();
+    eprintln!("announce mcp: serving on stdio");
+    for line in stdin.lock().lines() {
+        let line = match line {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("announce mcp: stdin read error: {e}");
+                break;
+            }
+        };
+        if let Some(reply) = handle_line(&line) {
+            let mut rendered = reply.to_string();
+            rendered.push('\n');
+            if out.write_all(rendered.as_bytes()).is_err() {
+                break;
+            }
+            let _ = out.flush();
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn req(id: Value, method: &str, params: Value) -> Value {
+        json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+    }
+
+    #[test]
+    fn initialize_replies_with_protocol_capabilities_and_version() {
+        let reply = handle_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(reply["jsonrpc"], "2.0");
+        assert_eq!(reply["id"], 1);
+        let result = &reply["result"];
+        assert_eq!(result["protocolVersion"], "2024-11-05");
+        assert_eq!(result["capabilities"]["tools"], json!({}));
+        assert_eq!(result["serverInfo"]["name"], "announce");
+        assert_eq!(result["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn initialized_notification_gets_no_reply() {
+        assert!(handle_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
+    }
+
+    #[test]
+    fn ping_replies_empty_result() {
+        let reply = handle_line(r#"{"jsonrpc":"2.0","id":"p","method":"ping"}"#).unwrap();
+        assert_eq!(reply["id"], "p");
+        assert_eq!(reply["result"], json!({}));
+    }
+
+    #[test]
+    fn tools_list_lists_announce_and_stop_tools() {
+        let reply = handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
+        let tools = reply["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["name"], "announce");
+        let schema = &tools[0]["inputSchema"];
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["properties"]["text"]["type"], "string");
+        assert_eq!(schema["properties"]["voice"]["type"], "boolean");
+        assert_eq!(schema["properties"]["voice"]["default"], false);
+        assert_eq!(schema["properties"]["background"]["type"], "string");
+        assert_eq!(schema["required"], json!(["text"]));
+        // stop: no-argument tool
+        assert_eq!(tools[1]["name"], "stop");
+        let stop_schema = &tools[1]["inputSchema"];
+        assert_eq!(stop_schema["type"], "object");
+        assert_eq!(stop_schema["properties"], json!({}));
+        assert_eq!(stop_schema["required"], json!([]));
+    }
+
+    #[test]
+    fn tools_call_stop_replies_with_stop_message() {
+        // No real playback is started here: with no registry file present the
+        // shared stop path reports "nothing playing".
+        let _ = std::fs::remove_file(crate::pid_file());
+        let reply = handle_line(
+            &req(Value::from(7), "tools/call", json!({"name":"stop","arguments":{}}))
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(reply["result"]["isError"], false);
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text == "nothing playing" || text.starts_with("stopped "), "{text}");
+    }
+
+    #[test]
+    fn unknown_method_is_method_not_found() {
+        let reply = handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"resources/list"}"#).unwrap();
+        assert_eq!(reply["error"]["code"], -32601);
+        assert!(reply["error"]["message"].as_str().unwrap().contains("resources/list"));
+        assert!(reply.get("result").is_none());
+    }
+
+    #[test]
+    fn parse_error_returns_32700_with_null_id() {
+        let reply = handle_line("{not json").unwrap();
+        assert_eq!(reply["error"]["code"], -32700);
+        assert_eq!(reply["id"], Value::Null);
+    }
+
+    #[test]
+    fn blank_lines_are_ignored() {
+        assert!(handle_line("").is_none());
+        assert!(handle_line("   ").is_none());
+    }
+
+    #[test]
+    fn tools_call_missing_text_is_invalid_params() {
+        let reply = handle_line(
+            &req(Value::from(4), "tools/call", json!({"name":"announce","arguments":{}}))
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(reply["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn tools_call_unknown_tool_is_tool_level_error_result() {
+        let reply = handle_line(
+            &req(Value::from(5), "tools/call", json!({"name":"nope","arguments":{"text":"x"}}))
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(reply["result"]["isError"], true);
+        assert!(reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("unknown tool"));
+    }
+
+    #[test]
+    fn tools_call_bad_voice_type_is_invalid_params() {
+        // voice=true is not forced through the live announce path here: the
+        // invalid-params check fires before any page/browser/voice work.
+        let reply = handle_line(
+            &req(
+                Value::from(6),
+                "tools/call",
+                json!({"name":"announce","arguments":{"text":"x","voice":"yes"}}),
+            )
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(reply["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn non_object_messages_are_silently_dropped() {
+        assert!(handle_line("[1,2,3]").is_none());
+        assert!(handle_line("42").is_none());
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    #[test]
+    fn announce_schema_offers_profile_enum() {
+        let schema = tool_definition()["inputSchema"].clone();
+        assert_eq!(schema["properties"]["profile"]["type"], "string");
+        assert_eq!(
+            schema["properties"]["profile"]["enum"],
+            json!(["danger", "celebration", "bubbles", "hourglass", "clock", "split-flap", "melt"])
+        );
+        assert_eq!(schema["required"], json!(["text"]));
+    }
+
+    #[test]
+    fn profile_with_background_is_rejected_before_opening_anything() {
+        let reply = handle_line(
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"announce","arguments":{"text":"x","profile":"danger","background":"aurora"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(reply["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn non_string_profile_is_invalid_params() {
+        let reply = handle_line(
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"announce","arguments":{"text":"x","profile":true}}}"#,
+        )
+        .unwrap();
+        assert_eq!(reply["error"]["code"], -32602);
+    }
+}

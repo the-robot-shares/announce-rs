@@ -1,0 +1,1615 @@
+use std::env;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ExitCode, Stdio};
+use std::time::Instant;
+
+mod backgrounds;
+mod doctor;
+mod mcp;
+
+/// Song library: `--song` resolves names/paths here.
+pub const SONG_LIBRARY: &str = "/Users/keithbrings/Work/Space/Noizu/media/suno-songs";
+
+/// Stdin-capable streaming player used for voice PCM. afplay cannot read
+/// stdin, so streaming uses ffplay (raw PCM via pipe) with the buffered
+/// WAV + afplay path kept as fallback. No new crate dependency.
+const STREAM_PLAYER: &str = "ffplay";
+
+/// ffplay args: hide its window/stats, read raw 24 kHz mono 16-bit PCM from stdin.
+fn player_args() -> Vec<String> {
+    [
+        "-nostats",
+        "-loglevel",
+        "quiet",
+        "-nodisp",
+        "-autoexit",
+        "-f",
+        "s16le",
+        "-ar",
+        &TTS_SAMPLE_RATE.to_string(),
+        "-ch_layout",
+        "mono",
+        "-i",
+        "pipe:0",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// Known demo profiles: (canonical name, filename keywords searched in
+/// ~/Downloads/html-message-pages). `celebration` maps to keyword
+/// `celebrate` because that is how the backing file is actually named;
+/// every other profile's keyword is its own name (backing file `<name>.html`).
+const KNOWN_PROFILES: [(&str, [&str; 1]); 7] = [
+    ("danger", ["danger"]),
+    ("celebration", ["celebrate"]),
+    ("bubbles", ["bubbles"]),
+    ("hourglass", ["hourglass"]),
+    ("clock", ["clock"]),
+    ("split-flap", ["split-flap"]),
+    ("melt", ["melt"]),
+];
+
+/// Pop-open ding WAV, played (afplay, detached) every time a page opens.
+const DING_WAV: &str = "/Users/keithbrings/Applications/announce/ding.wav";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+
+    if args.first().map(String::as_str) == Some("doctor") {
+        return ExitCode::from(doctor::run() as u8);
+    }
+
+    if args.first().map(String::as_str) == Some("mcp") {
+        return ExitCode::from(mcp::run() as u8);
+    }
+
+    if args.first().map(String::as_str) == Some("stop") {
+        println!("{}", stop_playback());
+        return ExitCode::SUCCESS;
+    }
+
+    if args.first().map(String::as_str) == Some("profile") {
+        return match run_profile(&args) {
+            Ok(url) => {
+                println!("{url}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("announce: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    let (text, voice, song, background, rest) = match parse_flags(&args) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            eprintln!("announce: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Resolve + start the song BEFORE opening any page: unknown or ambiguous
+    // names must exit 1 without side effects.
+    if let Some(s) = &song {
+        match resolve_song(s) {
+            Ok(path) => play_song_background(&path),
+            Err(e) => {
+                eprintln!("announce: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    // Same no-side-effects rule for --background: resolve (and fail on an
+    // unknown name) before any page is written or opened.
+    let background_css = match &background {
+        Some(spec) => match backgrounds::resolve(spec) {
+            Ok(css) => Some(css),
+            Err(e) => {
+                eprintln!("announce: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+
+    if let Some(text) = text {
+        return run_text(&text, voice, background_css);
+    }
+    if voice {
+        eprintln!("announce: --voice requires --text \"<message>\"");
+        return ExitCode::FAILURE;
+    }    let url = match rest.first() {
+        Some(url) => url.clone(),
+        None => match celebrate_url() {
+            Ok(url) => url,
+            Err(e) => {
+                eprintln!("announce: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+
+    play_ding();
+    match open::that(&url) {
+        Ok(()) => {
+            println!("{url}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("announce: failed to open browser: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `announce profile [<name> [<version>]]` — resolve a profile and open its
+/// HTML file in the default browser as a file:// URL.
+fn run_profile(args: &[String]) -> Result<String, String> {
+    if args.len() > 3 {
+        return Err("usage: announce profile [<name> [<version>]]".into());
+    }
+    let name = match args.get(1) {
+        Some(n) => n.clone(),
+        None => next_alternating_profile(&state_file())?,
+    };
+    let version = args.get(2).map(String::as_str);
+    let path = get_profile(&name, version)?;
+    let url = file_url(&path);
+    play_ding();
+    open::that(&url).map_err(|e| format!("failed to open browser: {e}"))?;
+    Ok(url)
+}
+
+/// Open a built-in profile page (`danger`, `celebration`) showing `text`.
+///
+/// The profile pages read `banner-text` from the URL fragment. macOS `open`
+/// drops fragments on file URLs, so a temp redirect page carries the fragment
+/// (same approach as `celebrate-ping`). Returns the profile URL with its
+/// fragment, which is what the browser ends up showing.
+fn announce_profile_text(name: &str, text: &str) -> Result<String, String> {
+    let path = get_profile(name, None)?;
+    let target = format!("{}#banner-text={}", file_url(&path), percent_encode(text));
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let page = env::temp_dir().join(format!("announce-profile-{}-{nanos}.html", std::process::id()));
+    fs::write(&page, redirect_page(&target))
+        .map_err(|e| format!("cannot write temp page {}: {e}", page.display()))?;
+    play_ding();
+    open::that(file_url(&page)).map_err(|e| format!("failed to open browser: {e}"))?;
+    Ok(target)
+}
+
+/// Percent-encode everything outside the URL unreserved set, so the text can
+/// sit safely in a fragment value.
+fn percent_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// HTML that immediately navigates to `target` (a file URL with a fragment).
+fn redirect_page(target: &str) -> String {
+    // Escape for a JS string literal inside <script>: backslash, quote, and `<`
+    // (so nothing can close the script element).
+    let js = target.replace('\\', "\\\\").replace('"', "\\\"").replace('<', "\\u003c");
+    format!(
+        "<!doctype html><meta charset=\"utf-8\"><title>announce</title>\
+         <meta http-equiv=\"refresh\" content=\"0; url={}\"><script>location.replace(\"{js}\");</script>",
+        html_escape(target)
+    )
+}
+
+/// Resolve a profile to its HTML file in ~/Downloads/html-message-pages.
+fn get_profile(name: &str, version: Option<&str>) -> Result<PathBuf, String> {
+    let dir = profile_dir()?;
+    resolve_profile(&dir, name, version)
+}
+
+fn profile_dir() -> Result<PathBuf, String> {
+    let home = env::var("HOME").map_err(|_| "HOME not set; cannot locate profiles".to_string())?;
+    Ok(Path::new(&home).join("Downloads").join("html-message-pages"))
+}
+
+/// Resolve a profile name to an HTML file under `dir`.
+///
+/// A profile is any `.html` file whose filename contains the profile name
+/// (or its known filename keyword, see `KNOWN_PROFILES`) case-insensitively
+/// — e.g. `danger.html`, `celebrate.html`. Multiple matches for one name
+/// are versions:
+///
+/// * If EVERY match's file stem carries an explicit version suffix —
+///   `v2`/`V3`, optionally after a `-`/`_` separator, or a bare trailing
+///   digit run after such a separator — that number is the version label.
+/// * Otherwise labels are ordinals `1`, `2`, … assigned in stable
+///   filename-sorted order.
+///
+/// `version == None` picks the default: the match with the highest label
+/// (with ordinals that is simply the last file in sorted order, i.e. the
+/// latest). Ties resolve to the later file in sorted order. A requested
+/// version may be written `2` or `v2`, case-insensitive.
+fn resolve_profile(dir: &Path, name: &str, version: Option<&str>) -> Result<PathBuf, String> {
+    let mut paths = matches_for(dir, &[name])?;
+    if paths.is_empty() {
+        if let Some((_, keywords)) = known_profile(name) {
+            paths = matches_for(dir, keywords)?;
+        }
+    }
+    if paths.is_empty() {
+        return Err(unknown_profile_error(dir, name));
+    }
+    let labels = labels_for(&paths);
+
+    match version {
+        None => {
+            let mut best: (u32, usize) = (0, 0);
+            for (i, l) in labels.iter().enumerate() {
+                if *l >= best.0 {
+                    best = (*l, i);
+                }
+            }
+            Ok(paths.remove(best.1))
+        }
+        Some(v) => {
+            let want = parse_version(v)
+                .ok_or_else(|| format!("invalid version '{v}': use a number like 2 or v2"))?;
+            labels
+                .iter()
+                .zip(&paths)
+                .find(|(l, _)| **l == want)
+                .map(|(_, p)| p.clone())
+                .ok_or_else(|| {
+                    let list: Vec<String> = labels.iter().map(|l| l.to_string()).collect();
+                    format!("profile '{name}' has no version {want}; versions found: {}", list.join(", "))
+                })
+        }
+    }
+}
+
+/// All `.html` files in `dir` whose filename contains any of `needles`
+/// case-insensitively, sorted stably by path.
+fn matches_for(dir: &Path, needles: &[&str]) -> Result<Vec<PathBuf>, String> {
+    let rd = fs::read_dir(dir).map_err(|e| format!("cannot read profile dir {}: {e}", dir.display()))?;
+    let lowered: Vec<String> = needles.iter().map(|n| n.to_lowercase()).collect();
+    let mut paths: Vec<PathBuf> = rd
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .map(|e| e.to_string_lossy().eq_ignore_ascii_case("html"))
+                    .unwrap_or(false)
+                && p.file_name()
+                    .map(|f| {
+                        let fname = f.to_string_lossy().to_lowercase();
+                        lowered.iter().any(|n| fname.contains(n))
+                    })
+                    .unwrap_or(false)
+        })
+        .collect();
+    paths.sort();
+    Ok(paths)
+}
+
+/// Version labels for a sorted match list — see `resolve_profile` for the rule.
+fn labels_for(paths: &[PathBuf]) -> Vec<u32> {
+    let explicit: Vec<Option<u32>> = paths.iter().map(|p| stem_version_number(p)).collect();
+    if explicit.iter().all(|e| e.is_some()) {
+        explicit.into_iter().flatten().collect()
+    } else {
+        (1..=paths.len() as u32).collect()
+    }
+}
+
+/// Numeric version suffix in a file stem: trailing digits preceded by
+/// `v`/`V` or a `-`/`_` separator (or the start of the stem).
+fn stem_version_number(path: &Path) -> Option<u32> {
+    let stem = path.file_stem()?.to_str()?;
+    let mut digits_start = stem.len();
+    for (i, c) in stem.char_indices().rev() {
+        if c.is_ascii_digit() {
+            digits_start = i;
+        } else {
+            break;
+        }
+    }
+    if digits_start == stem.len() {
+        return None;
+    }
+    let digits = &stem[digits_start..];
+    let before = &stem[..digits_start];
+    let ok = before.ends_with(['v', 'V', '-', '_']) || before.is_empty();
+    if !ok {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn parse_version(v: &str) -> Option<u32> {
+    let t = v.trim();
+    let t = t.strip_prefix('v').or_else(|| t.strip_prefix('V')).unwrap_or(t);
+    t.parse().ok()
+}
+
+/// The known-profile entry matching `name` case-insensitively, if any.
+fn known_profile(name: &str) -> Option<(&str, &[&str; 1])> {
+    KNOWN_PROFILES
+        .iter()
+        .find(|(canonical, _)| canonical.eq_ignore_ascii_case(name))
+        .map(|(canonical, keywords)| (*canonical, keywords))
+}
+
+/// One-line error listing the known profile names and the versions found for each.
+fn unknown_profile_error(dir: &Path, name: &str) -> String {
+    let mut known = Vec::new();
+    for (canonical, keywords) in &KNOWN_PROFILES {
+        let labels = matches_for(dir, keywords)
+            .map(|m| labels_for(&m))
+            .unwrap_or_default();
+        if labels.is_empty() {
+            known.push(format!("{canonical} (no files)"));
+        } else {
+            let list: Vec<String> = labels.iter().map(|l| l.to_string()).collect();
+            known.push(format!("{canonical} [{}]", list.join(", ")));
+        }
+    }
+    format!("unknown profile '{name}'; known profiles: {}", known.join(", "))
+}
+
+/// When no profile is named: alternate between the known profiles on each run,
+/// remembering the last choice as a one-line state file under the temp dir
+/// (resets on reboot — acceptable for demo magic; first run shows danger).
+fn next_alternating_profile(state_path: &Path) -> Result<String, String> {
+    let last = fs::read_to_string(state_path).unwrap_or_default();
+    let next = if last.trim().eq_ignore_ascii_case(KNOWN_PROFILES[0].0) {
+        KNOWN_PROFILES[1].0
+    } else {
+        KNOWN_PROFILES[0].0
+    };
+    fs::write(state_path, next).map_err(|e| format!("failed to record last profile: {e}"))?;
+    Ok(next.to_string())
+}
+
+fn state_file() -> PathBuf {
+    env::temp_dir().join("announce-last-profile")
+}
+
+/// `announce --song <name-or-path>` — resolve a song in the library
+/// (`SONG_LIBRARY`) and start playing it with afplay in the background.
+fn resolve_song(name_or_path: &str) -> Result<PathBuf, String> {
+    resolve_song_in(Path::new(SONG_LIBRARY), name_or_path)
+}
+
+/// Resolve `name_or_path` against song library `dir`.
+///
+/// * Absolute paths are accepted only if they resolve (exist) under `dir`
+///   and name an .mp3 file.
+/// * A bare name matches the filename stem (or full filename) of non-hidden
+///   .mp3 files, case-insensitively. An exact stem match wins; otherwise a
+///   unique stem containing the name matches; multiple matches are ambiguous.
+fn resolve_song_in(dir: &Path, name_or_path: &str) -> Result<PathBuf, String> {
+    let candidate = Path::new(name_or_path);
+    if candidate.is_absolute() {
+        let dir_can = dir
+            .canonicalize()
+            .map_err(|e| format!("song library {} not accessible: {e}", dir.display()))?;
+        let file_can = candidate
+            .canonicalize()
+            .map_err(|_| format!("song not found: {name_or_path}"))?;
+        if !file_can.starts_with(&dir_can) {
+            return Err(format!("song path must live under {}", dir.display()));
+        }
+        if !file_can.is_file() || !is_mp3(&file_can) {
+            return Err(format!("song path is not an .mp3 file: {name_or_path}"));
+        }
+        return Ok(file_can);
+    }
+
+    let rd =
+        fs::read_dir(dir).map_err(|e| format!("cannot read song library {}: {e}", dir.display()))?;
+    let needle = name_or_path.to_lowercase();
+    let mut exact: Option<PathBuf> = None;
+    let mut partial: Vec<PathBuf> = Vec::new();
+    for entry in rd.filter_map(|e| e.ok()) {
+        let p = entry.path();
+        if !p.is_file() || !is_mp3(&p) {
+            continue;
+        }
+        let fname = p.file_name().map(|f| f.to_string_lossy().into_owned());
+        let Some(fname) = fname else { continue };
+        if fname.starts_with('.') {
+            continue; // hidden files (.DS_Store, ._* AppleDouble, …)
+        }
+        let stem = p
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if stem == needle || fname.to_lowercase() == needle {
+            exact = Some(p);
+        } else if stem.contains(&needle) {
+            partial.push(p);
+        }
+    }
+    if let Some(p) = exact {
+        return Ok(p);
+    }
+    match partial.len() {
+        0 => Err(format!(
+            "unknown song '{name_or_path}'; songs live in {}",
+            dir.display()
+        )),
+        1 => Ok(partial.remove(0)),
+        n => {
+            let names: Vec<String> = partial
+                .iter()
+                .filter_map(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()))
+                .collect();
+            Err(format!(
+                "ambiguous song '{name_or_path}' matches {n} files: {}",
+                names.join(", ")
+            ))
+        }
+    }
+}
+
+/// True when `p`'s extension is `mp3` (case-insensitive).
+fn is_mp3(p: &Path) -> bool {
+    p.extension()
+        .map(|e| e.to_string_lossy().eq_ignore_ascii_case("mp3"))
+        .unwrap_or(false)
+}
+
+/// Start `afplay <path>` detached in the background. The child outlives the
+/// announce process (demo music keeps playing after the CLI returns). The
+/// child's PID is recorded in the playback registry so `announce stop` can
+/// end it later.
+fn play_song_background(path: &Path) {
+    match std::process::Command::new("afplay")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => {
+            record_pid(&pid_file(), child.id(), "afplay");
+            eprintln!("song: playing {} (afplay pid {})", path.display(), child.id());
+        }
+        Err(e) => eprintln!("song: failed to start afplay: {e}"),
+    }
+}
+
+/// Best-effort pop-open ding: play `DING_WAV` with afplay, detached, and
+/// record its PID in the playback registry exactly like the song/TTS players
+/// so `announce stop` can end it. NEVER fails the announce — spawn or
+/// registry errors are logged to stderr only.
+fn play_ding() {
+    let child = std::process::Command::new("afplay")
+        .arg(DING_WAV)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    match child {
+        Ok(c) => {
+            record_pid(&pid_file(), c.id(), "afplay");
+            eprintln!("ding: playing {} (afplay pid {})", DING_WAV, c.id());
+        }
+        Err(e) => eprintln!("ding: failed to start afplay (ignored): {e}"),
+    }
+}
+
+// --- Playback PID registry (`announce stop`) -------------------------------
+//
+// Audio plays in a separate process (ffplay for streamed voice, afplay for
+// --song), so the page (and later CLI invocations) cannot stop it directly.
+// Every spawned player records `<pid> <comm>` in announce-playback.pids in
+// the temp dir; `announce stop` SIGTERMs the recorded PIDs that still name a
+// player binary and removes the registry file.
+
+/// Command names a PID must still carry to be signalled.
+const PLAYER_NAMES: [&str; 2] = ["ffplay", "afplay"];
+
+fn pid_file() -> PathBuf {
+    env::temp_dir().join("announce-playback.pids")
+}
+
+/// Basename of a `ps comm` value ("/usr/bin/afplay" → "afplay").
+fn comm_basename(comm: &str) -> &str {
+    comm.rsplit('/').next().unwrap_or(comm)
+}
+
+/// True when `comm` names a known playback player binary (rejects reused
+/// PIDs now owned by anything else).
+fn is_player_name(comm: &str) -> bool {
+    PLAYER_NAMES
+        .iter()
+        .any(|p| comm_basename(comm).eq_ignore_ascii_case(p))
+}
+
+/// Parse the registry: one `<pid> <comm>` per line; malformed lines skipped.
+fn parse_pid_lines(text: &str) -> Vec<(u32, String)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(p), Some(c)) = (parts.next(), parts.next()) {
+            if let Ok(pid) = p.parse::<u32>() {
+                out.push((pid, c.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// Append `<pid> <comm>` to the registry at `path`.
+fn record_pid(path: &Path, pid: u32, comm: &str) {
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{pid} {comm}");
+    }
+}
+
+/// Drop `pid` from the registry at `path` (playback ended normally); the
+/// file is deleted once no entries remain.
+fn remove_pid(path: &Path, pid: u32) {
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    let kept: Vec<String> = parse_pid_lines(&text)
+        .into_iter()
+        .filter(|(p, _)| *p != pid)
+        .map(|(p, c)| format!("{p} {c}"))
+        .collect();
+    if kept.is_empty() {
+        let _ = fs::remove_file(path);
+    } else {
+        let _ = fs::write(path, kept.join("\n") + "\n");
+    }
+}
+
+/// Current `ps comm` of `pid`; None when the process is gone.
+fn ps_comm(pid: u32) -> Option<String> {
+    let out = std::process::Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "comm="])
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+/// Parent PID of this process (via `ps -o ppid=`), None when unavailable.
+fn parent_pid() -> Option<u32> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "ppid=", "-p", &std::process::id().to_string()])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// True when `pid` must never be signalled: PID 0 (a kill to 0 targets the
+/// caller's whole process group), this process itself, or its parent shell.
+fn is_forbidden_target(pid: u32, self_pid: u32, ppid: Option<u32>) -> bool {
+    pid == 0 || pid == self_pid || ppid == Some(pid)
+}
+
+/// `announce stop` core (also the MCP `stop` tool): SIGTERM every recorded
+/// PID that still names ffplay/afplay, remove the registry, report.
+/// Returns "stopped N" or "nothing playing"; callers exit 0 either way.
+pub fn stop_playback() -> String {
+    let path = pid_file();
+    let Ok(text) = fs::read_to_string(&path) else {
+        return "nothing playing".to_string();
+    };
+    let self_pid = std::process::id();
+    let ppid = parent_pid();
+    let mut stopped = 0usize;
+    for (pid, _) in parse_pid_lines(&text) {
+        if is_forbidden_target(pid, self_pid, ppid) {
+            continue;
+        }
+        if ps_comm(pid).is_some_and(|c| is_player_name(&c)) {
+            let ok = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok {
+                stopped += 1;
+            }
+        }
+    }
+    let _ = fs::remove_file(&path);
+    if stopped == 0 {
+        "nothing playing".to_string()
+    } else {
+        format!("stopped {stopped}")
+    }
+}
+
+/// Open a text announcement page in the browser (fresh tab) and, with
+/// `voice`, also speak it via DashScope omni TTS. `background` (already
+/// resolved to its CSS) injects an animated background layer. Returns the
+/// page's file:// URL. Shared by `announce --text` and the MCP `announce`
+/// tool.
+fn announce_text(text: &str, voice: bool, background: Option<&str>) -> Result<String, String> {
+    let url = text_page_url(text, background)?;
+    play_ding();
+    open::that(&url).map_err(|e| format!("failed to open browser: {e}"))?;
+    if voice {
+        speak(text)?;
+    }
+    Ok(url)
+}
+
+/// `announce --text "<message>" [--voice] [--background <name|1-10>]` — open
+/// the announcement page and print its URL; with `--voice`, also speak the
+/// message.
+fn run_text(text: &str, voice: bool, background: Option<&str>) -> ExitCode {
+    match announce_text(text, voice, background) {
+        Ok(url) => {
+            println!("{url}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("announce: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Parse `--text <msg>` / `--text=<msg>`, `--voice`, `--song <name>` /
+/// `--song=<name>`, and `--background <name|1-10>` / `--background=<name>`
+/// out of the args, returning them plus any leftover positionals (URL path
+/// etc.).
+fn parse_flags(
+    args: &[String],
+) -> Result<
+    (
+        Option<String>,
+        bool,
+        Option<String>,
+        Option<String>,
+        Vec<String>,
+    ),
+    String,
+> {
+    let mut text = None;
+    let mut voice = false;
+    let mut song = None;
+    let mut background = None;
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--voice" => {
+                voice = true;
+                i += 1;
+            }
+            "--text" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => {
+                        text = Some(v.clone());
+                        i += 1;
+                    }
+                    None => return Err("usage: announce --text \"<message>\" [--voice]".into()),
+                }
+            }
+            _ if args[i].starts_with("--text=") => {
+                text = Some(args[i]["--text=".len()..].to_string());
+                i += 1;
+            }
+            "--song" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => {
+                        song = Some(v.clone());
+                        i += 1;
+                    }
+                    None => {
+                        return Err("usage: announce --song <name-or-path> [--text \"<message>\"]"
+                            .into())
+                    }
+                }
+            }
+            _ if args[i].starts_with("--song=") => {
+                song = Some(args[i]["--song=".len()..].to_string());
+                i += 1;
+            }
+            "--background" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => {
+                        background = Some(v.clone());
+                        i += 1;
+                    }
+                    None => {
+                        return Err(
+                            "usage: announce --background <name|1-10> --text \"<message>\"".into()
+                        )
+                    }
+                }
+            }
+            _ if args[i].starts_with("--background=") => {
+                background = Some(args[i]["--background=".len()..].to_string());
+                i += 1;
+            }
+            _ => {
+                rest.push(args[i].clone());
+                i += 1;
+            }
+        }
+    }
+    Ok((text, voice, song, background, rest))
+}
+
+/// Temp copy of the celebration page with `text` (and optionally the CSS of
+/// an animated `background`) injected; returns its file:// URL.
+fn text_page_url(text: &str, background: Option<&str>) -> Result<String, String> {
+    let src = celebrate_path()?;
+    let html = fs::read_to_string(&src)
+        .map_err(|e| format!("cannot read celebrate page {}: {e}", src.display()))?;
+    let patched = inject_text(&html, text);
+    let patched = match background {
+        Some(css) => inject_background(&patched, css),
+        None => patched,
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = env::temp_dir().join(format!("announce-text-{}-{nanos}.html", std::process::id()));
+    fs::write(&path, patched).map_err(|e| format!("cannot write temp page {}: {e}", path.display()))?;
+    Ok(file_url(&path))
+}
+
+/// HTML-escape text for safe insertion into an element's innerHTML.
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+/// Append an override script that sets the page's `#banner` element to the
+/// (HTML-escaped) text — placed after the page's own script so it wins, and
+/// before `</body>` when present.
+fn inject_text(html: &str, text: &str) -> String {
+    let snippet = format!(
+        "\n<script>(function(){{var b=document.getElementById('banner');if(b)b.innerHTML='{}';}})();</script>\n",
+        html_escape(text)
+    );
+    match rfind_ignore_case(html, "</body>") {
+        Some(i) => format!("{}{}{}", &html[..i], snippet, &html[i..]),
+        None => format!("{html}{snippet}"),
+    }
+}
+
+/// Append a `<style>` block with an animated background's CSS — placed
+/// before `</body>` when present (same splice point as `inject_text`), so
+/// the page stays valid and the background layer sits behind the content.
+fn inject_background(html: &str, css: &str) -> String {
+    // The layer element must exist in the DOM or the `.announce-bg` CSS
+    // (and its ::before/::after animations) never renders.
+    let snippet = format!("\n<div class=\"announce-bg\"></div>\n<style>\n{css}\n</style>\n");
+    match rfind_ignore_case(html, "</body>") {
+        Some(i) => format!("{}{}{}", &html[..i], snippet, &html[i..]),
+        None => format!("{html}{snippet}"),
+    }
+}
+
+/// Last index of `needle` in `hay` case-insensitively (ASCII-safe, no alloc).
+fn rfind_ignore_case(hay: &str, needle: &str) -> Option<usize> {
+    let (hb, nb) = (hay.as_bytes(), needle.as_bytes());
+    if nb.len() > hb.len() {
+        return None;
+    }
+    (0..=hb.len() - nb.len())
+        .rev()
+        .find(|&i| hb[i..i + nb.len()].eq_ignore_ascii_case(nb))
+}
+
+/// Speak `text` via DashScope omni TTS: stream chat completions, decode the
+/// base64 PCM (24 kHz mono 16-bit) chunks and feed them to a stdin-capable
+/// player (ffplay) as they arrive, so playback starts on the first chunk.
+/// If the streaming player cannot start, falls back to buffering the whole
+/// stream into a WAV and playing it with afplay.
+fn speak(text: &str) -> Result<(), String> {
+    let key = api_key().ok_or_else(|| {
+        "voice requires an API key: set QWEN_API_KEY (or DASHSCOPE_API_KEY)".to_string()
+    })?;
+    let base = env::var("DASHSCOPE_BASE_URL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "https://dashscope-intl.aliyuncs.com".to_string());
+    let url = format!("{base}/compatible-mode/v1/chat/completions");
+    let body = tts_request_body(text);
+    let started = Instant::now();
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(120))
+        .build();
+    let resp = agent
+        .post(&url)
+        .set("Authorization", &format!("Bearer {key}"))
+        .set("Content-Type", "application/json")
+        .set("Accept", "text/event-stream")
+        .send_string(&body);
+
+    let resp = match resp {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, _)) => return Err(format!("voice: HTTP {code}")),
+        Err(e) => return Err(format!("voice: request failed: {e}")),
+    };
+    let status = resp.status();
+    eprintln!(
+        "voice: HTTP {status}, response headers after {} ms",
+        started.elapsed().as_millis()
+    );
+    play_stream(resp.into_reader(), started)
+}
+
+/// Read the SSE stream line by line, decode audio chunks and pipe them to
+/// `STREAM_PLAYER` via stdin. Falls back to the buffered WAV + afplay path
+/// when the player cannot start (spawn failure or death before any audio).
+fn play_stream(reader: impl Read, started: Instant) -> Result<(), String> {
+    let child: Option<Child> = match std::process::Command::new(STREAM_PLAYER)
+        .args(player_args())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => {
+            record_pid(&pid_file(), c.id(), STREAM_PLAYER);
+            Some(c)
+        }
+        Err(_) => None,
+    };
+    let mut child = child;
+    // PID (if any) registered for this player, so playback-end paths can
+    // drop the registry entry.
+    let player_pid = child.as_ref().map(|c| c.id());
+    let mut stdin: Option<ChildStdin> = child.as_mut().and_then(|c| c.stdin.take());
+
+    let mut pcm: Vec<u8> = Vec::new();
+    let mut streamed = 0usize;
+    let mut br = BufReader::new(reader);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match br.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                if let Some(mut c) = child.take() {
+                    let _ = c.kill();
+                }
+                remove_pid(&pid_file(), player_pid.unwrap_or(0));
+                return Err(format!("voice: stream read failed: {e}"));
+            }
+        }
+        let Some(payload) = line.trim().strip_prefix("data: ") else {
+            continue;
+        };
+        if payload == "[DONE]" {
+            continue;
+        }
+        let Some(chunk) = audio_from_line(payload) else {
+            continue;
+        };
+        pcm.extend_from_slice(&chunk);
+        if let Some(st) = stdin.as_mut() {
+            match st.write_all(&chunk).and_then(|_| st.flush()) {
+                Ok(()) => {
+                    if streamed == 0 {
+                        eprintln!(
+                            "voice: first audio {} ms after start (streaming via {STREAM_PLAYER})",
+                            started.elapsed().as_millis()
+                        );
+                    }
+                    streamed += chunk.len();
+                }
+                Err(_) => {
+                    // Player exited (missing binary fails at spawn; a dead
+                    // device shows up as a write error here).
+                    let _ = child.take().map(|mut c| c.wait());
+                    stdin = None;
+                    remove_pid(&pid_file(), player_pid.unwrap_or(0));
+                    if streamed > 0 {
+                        return Err(format!("voice: {STREAM_PLAYER} exited mid-stream"));
+                    }
+                    eprintln!("voice: {STREAM_PLAYER} unavailable; falling back to wav + afplay");
+                }
+            }
+        }
+    }
+    drop(stdin);
+    let _ = child.take().map(|mut c| c.wait());
+    remove_pid(&pid_file(), player_pid.unwrap_or(0));
+
+    if streamed > 0 {
+        eprintln!(
+            "voice: {} pcm bytes streamed, stream end {} ms",
+            streamed,
+            started.elapsed().as_millis()
+        );
+        return Ok(());
+    }
+
+    // Buffered fallback: wrap everything collected in a WAV and play with afplay.
+    if pcm.is_empty() {
+        return Err("voice: no audio data in response".into());
+    }
+    let wav = wav_wrap(&pcm);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = env::temp_dir().join(format!("announce-voice-{nanos}.wav"));
+    fs::write(&path, &wav).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    eprintln!(
+        "voice: {} pcm bytes buffered, {} wav bytes (fallback), {}",
+        pcm.len(),
+        wav.len(),
+        path.display()
+    );
+    let mut child = match std::process::Command::new("afplay").arg(&path).spawn() {
+        Ok(c) => c,
+        Err(e) => return Err(format!("failed to run afplay: {e}")),
+    };
+    record_pid(&pid_file(), child.id(), "afplay");
+    let out = match child.wait() {
+        Ok(s) => s,
+        Err(e) => {
+            remove_pid(&pid_file(), child.id());
+            return Err(format!("failed to run afplay: {e}"));
+        }
+    };
+    remove_pid(&pid_file(), child.id());
+    if !out.success() {
+        return Err(format!("afplay exited with {out}"));
+    }
+    Ok(())
+}
+
+/// API key from QWEN_API_KEY, falling back to DASHSCOPE_API_KEY. Never printed.
+fn api_key() -> Option<String> {
+    for var in ["QWEN_API_KEY", "DASHSCOPE_API_KEY"] {
+        if let Ok(v) = env::var(var) {
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+const TTS_MODEL: &str = "qwen3-omni-flash";
+const TTS_VOICE: &str = "Cherry";
+const TTS_SAMPLE_RATE: u32 = 24000;
+
+const TTS_SYSTEM_PROMPT: &str = "You are a text-to-speech engine. Speak the user text exactly and completely, word for word. Do not add, omit, or rephrase any words. Do not respond or converse.";
+
+/// Streaming chat-completions body requesting spoken audio (same shape as
+/// notify-mcp's DashScope TTS client).
+fn tts_request_body(text: &str) -> String {
+    format!(
+        concat!(
+            r#"{{"model":"{model}","stream":true,"stream_options":{{"include_usage":true}},"#,
+            r#""messages":[{{"role":"system","content":[{{"type":"text","text":"{sys}"}}]}},"#,
+            r#"{{"role":"user","content":[{{"type":"text","text":"{user}"}}]}}],"#,
+            r#""modalities":["text","audio"],"audio":{{"voice":"{voice}","format":"wav"}}}}"#
+        ),
+        model = TTS_MODEL,
+        sys = json_escape(TTS_SYSTEM_PROMPT),
+        user = json_escape(text),
+        voice = TTS_VOICE
+    )
+}
+
+/// JSON string-escape `s` (quote content only, delimiters added by caller).
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Collect the audio payload from a whole SSE chat-completions response:
+/// each `data:` line's choices[].delta.audio.data (or message.audio.data)
+/// holds base64-encoded PCM. (Buffered path / tests; the live voice path
+/// decodes per line in `play_stream`.)
+#[allow(dead_code)]
+fn extract_audio(raw: &str) -> Result<Vec<u8>, String> {
+    let mut pcm = Vec::new();
+    for line in raw.lines() {
+        if let Some(payload) = line.trim().strip_prefix("data: ") {
+            if let Some(bytes) = audio_from_line(payload) {
+                pcm.extend(bytes);
+            }
+        }
+    }
+    if pcm.is_empty() {
+        Err("voice: no audio data in response".into())
+    } else {
+        Ok(pcm)
+    }
+}
+
+/// Decode the audio bytes out of one SSE `data:` payload line: finds
+/// choices[].delta.audio.data (or message.audio.data) and base64-decodes it.
+/// Returns None for lines without audio.
+fn audio_from_line(payload: &str) -> Option<Vec<u8>> {
+    let i = payload.find("\"audio\"")?;
+    let rest = &payload[i..];
+    const KEY: &str = "\"data\":\"";
+    let k = rest.find(KEY)?;
+    let after = &rest[k + KEY.len()..];
+    let end = after.find('"')?;
+    b64_decode(&after[..end])
+}
+
+/// Minimal standard base64 decoder (padding and whitespace tolerated).
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut rev = [255u8; 256];
+    for (i, &c) in TABLE.iter().enumerate() {
+        rev[c as usize] = i as u8;
+    }
+    let mut out = Vec::with_capacity(s.len() / 4 * 3);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    let mut pad = 0usize;
+    for c in s.bytes() {
+        match c {
+            b'=' => {
+                pad += 1;
+                continue;
+            }
+            b'\n' | b'\r' | b' ' | b'\t' => continue,
+            _ => {}
+        }
+        if pad > 0 {
+            return None;
+        }
+        let v = rev[c as usize];
+        if v == 255 {
+            return None;
+        }
+        buf = (buf << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Wrap raw 24 kHz mono 16-bit PCM in a RIFF/WAVE header.
+fn wav_wrap(pcm: &[u8]) -> Vec<u8> {
+    let (rate, channels, bits) = (TTS_SAMPLE_RATE, 1u16, 16u16);
+    let byte_rate = rate * channels as u32 * (bits as u32 / 8);
+    let len = pcm.len() as u32;
+    let mut v = Vec::with_capacity(44 + pcm.len());
+    v.extend_from_slice(b"RIFF");
+    v.extend_from_slice(&(36 + len).to_le_bytes());
+    v.extend_from_slice(b"WAVEfmt ");
+    v.extend_from_slice(&16u32.to_le_bytes());
+    v.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    v.extend_from_slice(&channels.to_le_bytes());
+    v.extend_from_slice(&rate.to_le_bytes());
+    v.extend_from_slice(&byte_rate.to_le_bytes());
+    v.extend_from_slice(&(channels * bits / 8).to_le_bytes()); // block align
+    v.extend_from_slice(&bits.to_le_bytes());
+    v.extend_from_slice(b"data");
+    v.extend_from_slice(&len.to_le_bytes());
+    v.extend_from_slice(pcm);
+    v
+}
+
+/// file:// URL for a path with minimal percent-encoding (std only).
+fn file_url(path: &Path) -> String {
+    let mut url = String::from("file://");
+    for b in path.to_string_lossy().bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'.' | b'-' | b'_' | b'~' => {
+                url.push(b as char)
+            }
+            _ => url.push_str(&format!("%{b:02X}")),
+        }
+    }
+    url
+}
+
+/// Bare `announce` (no arguments): open the celebration page
+/// ~/Downloads/html-message-pages/celebrate.html in the default browser.
+fn celebrate_url() -> Result<String, String> {
+    let path = celebrate_path()?;
+    if !path.is_file() {
+        return Err(format!("celebrate page not found: {}", path.display()));
+    }
+    Ok(file_url(&path))
+}
+
+/// Path to the celebration page in ~/Downloads/html-message-pages.
+fn celebrate_path() -> Result<PathBuf, String> {
+    let home = env::var("HOME")
+        .map_err(|_| "HOME not set; cannot locate celebrate page".to_string())?;
+    Ok(Path::new(&home)
+        .join("Downloads")
+        .join("html-message-pages")
+        .join("celebrate.html"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_profile_dir(tag: &str, files: &[&str]) -> PathBuf {
+        let dir = env::temp_dir().join(format!("announce-test-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for f in files {
+            fs::write(dir.join(f), "<html></html>").unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn resolves_by_name_alias_and_case_insensitively() {
+        let dir = temp_profile_dir("ci", &["danger.html", "celebrate.html", "README.md"]);
+        assert!(resolve_profile(&dir, "DANGER", None)
+            .unwrap()
+            .ends_with("danger.html"));
+        // "celebration" resolves through its known filename keyword "celebrate"
+        assert!(resolve_profile(&dir, "celebration", None)
+            .unwrap()
+            .ends_with("celebrate.html"));
+        assert!(resolve_profile(&dir, "nope", None).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn versions_are_ordinals_and_default_is_last() {
+        let dir = temp_profile_dir("vers", &["danger-a.html", "danger-b.html"]);
+        assert!(resolve_profile(&dir, "danger", None)
+            .unwrap()
+            .ends_with("danger-b.html"));
+        assert!(resolve_profile(&dir, "danger", Some("1"))
+            .unwrap()
+            .ends_with("danger-a.html"));
+        assert!(resolve_profile(&dir, "danger", Some("v2"))
+            .unwrap()
+            .ends_with("danger-b.html"));
+        let err = resolve_profile(&dir, "danger", Some("3")).unwrap_err();
+        assert!(err.contains("versions found: 1, 2"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn explicit_stem_labels_win_and_default_is_numeric_max() {
+        let dir = temp_profile_dir("stem", &["danger-v1.html", "danger-v2.html", "danger-v10.html"]);
+        // explicit labels 1,2,10 — default is numeric max (v10), not lexical-last (v2)
+        assert!(resolve_profile(&dir, "danger", None)
+            .unwrap()
+            .ends_with("danger-v10.html"));
+        assert!(resolve_profile(&dir, "danger", Some("10"))
+            .unwrap()
+            .ends_with("danger-v10.html"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parse_flags_handles_both_forms_and_positionals() {
+        let a: Vec<String> = ["--text", "hi there", "--voice"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (text, voice, song, _, rest) = parse_flags(&a).unwrap();
+        assert_eq!(text.as_deref(), Some("hi there"));
+        assert!(voice);
+        assert!(song.is_none());
+        assert!(rest.is_empty());
+
+        let a: Vec<String> = ["--text=eq form", "some/path"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (text, voice, song, _, rest) = parse_flags(&a).unwrap();
+        assert_eq!(text.as_deref(), Some("eq form"));
+        assert!(!voice);
+        assert!(song.is_none());
+        assert_eq!(rest, vec!["some/path".to_string()]);
+
+        let a: Vec<String> = ["--voice"].iter().map(|s| s.to_string()).collect();
+        let (text, voice, _, _, _) = parse_flags(&a).unwrap();
+        assert!(text.is_none());
+        assert!(voice);
+
+        let a: Vec<String> = ["--song", "bubblegum-bolt", "--text", "go"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (text, voice, song, _, rest) = parse_flags(&a).unwrap();
+        assert_eq!(text.as_deref(), Some("go"));
+        assert!(!voice);
+        assert_eq!(song.as_deref(), Some("bubblegum-bolt"));
+        assert!(rest.is_empty());
+
+        let a: Vec<String> = ["--song=/tmp/x.mp3"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (_, _, song, _, _) = parse_flags(&a).unwrap();
+        assert_eq!(song.as_deref(), Some("/tmp/x.mp3"));
+
+        let a: Vec<String> = ["--song"].iter().map(|s| s.to_string()).collect();
+        assert!(parse_flags(&a).is_err());
+
+        let a: Vec<String> = ["--text", "hi", "--background", "aurora"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (text, _, _, background, rest) = parse_flags(&a).unwrap();
+        assert_eq!(text.as_deref(), Some("hi"));
+        assert_eq!(background.as_deref(), Some("aurora"));
+        assert!(rest.is_empty());
+
+        let a: Vec<String> = ["--background=3", "--text=go"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (_, _, _, background, _) = parse_flags(&a).unwrap();
+        assert_eq!(background.as_deref(), Some("3"));
+
+        let a: Vec<String> = ["--background"].iter().map(|s| s.to_string()).collect();
+        assert!(parse_flags(&a).is_err());
+    }
+
+    #[test]
+    fn inject_background_lands_before_body_and_keeps_html_valid() {
+        let page = "<html><body><div id=\"banner\"></div></body></html>";
+        let out = inject_background(page, "<!-- css -->");
+        assert_eq!(out.matches("</body>").count(), 1);
+        let style = out.find("<style>").unwrap();
+        let body = out.rfind("</body>").unwrap();
+        assert!(style < body);
+        assert!(out.contains("<!-- css -->"));
+        // no-</body> pages: snippet appended at the end (same fallback as
+        // inject_text)
+        let page = "<html><div></div></html>";
+        let out = inject_background(page, "x");
+        assert!(out.contains("<style>\nx\n</style>"));
+        assert!(out.ends_with("</style>\n"));
+    }
+
+    #[test]
+    fn html_escape_neutralizes_markup() {
+        assert_eq!(html_escape("<b class='x'>&\""), "&lt;b class=&#39;x&#39;&gt;&amp;&quot;");
+        assert_eq!(html_escape("plain text-1.0"), "plain text-1.0");
+    }
+
+    #[test]
+    fn inject_text_lands_before_body_and_escapes() {
+        let page = "<html><body><div id=\"banner\"></div><script>x();</script></body></html>";
+        let out = inject_text(page, "a<b>&'\"");
+        let before = out.rfind("</body>").unwrap();
+        let marker = out.find("b.innerHTML='a&lt;b&gt;&amp;&#39;&quot;'").unwrap();
+        assert!(marker < before);
+        // injected script comes after the page's own script, so the override wins
+        assert!(out.find("x();").unwrap() < marker);
+        let no_body = "<html><div id=\"banner\"></div></html>";
+        assert!(inject_text(no_body, "hi").ends_with("b.innerHTML='hi';})();</script>\n"));
+    }
+
+    #[test]
+    fn b64_decode_roundtrips_and_rejects_garbage() {
+        assert_eq!(b64_decode("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(b64_decode("aGVsbG8h").unwrap(), b"hello!");
+        assert_eq!(b64_decode("aGVs\nbG8=").unwrap(), b"hello");
+        assert!(b64_decode("a*b").is_none());
+        assert!(b64_decode("a=x").is_none());
+    }
+
+    #[test]
+    fn wav_wrap_produces_valid_44byte_header() {
+        let wav = wav_wrap(&[0u8; 100]);
+        assert_eq!(wav.len(), 144);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[36..40], b"data");
+        // data chunk size == 100
+        assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 100);
+        // RIFF size == 36 + 100
+        assert_eq!(u32::from_le_bytes(wav[4..8].try_into().unwrap()), 136);
+        // sample rate 24000, mono, 16-bit
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 24000);
+        assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(wav[34..36].try_into().unwrap()), 16);
+    }
+
+    #[test]
+    fn extract_audio_concatenates_delta_chunks() {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n\
+                   data: {\"choices\":[{\"delta\":{\"audio\":{\"data\":\"aGVsbG8=\"}}}]}\
+                   \n\ndata: {\"choices\":[{\"delta\":{\"audio\":{\"data\":\"IQ==\"}}}]}\
+                   \n\ndata: [DONE]\n";
+        assert_eq!(extract_audio(sse).unwrap(), b"hello!");
+        assert!(extract_audio("data: {\"usage\":{}}\n\ndata: [DONE]\n").is_err());
+    }
+
+    #[test]
+    fn tts_body_carries_model_voice_and_escaped_text() {
+        let body = tts_request_body("say \"hi\"");
+        assert!(body.contains("\"model\":\"qwen3-omni-flash\""));
+        assert!(body.contains("\"voice\":\"Cherry\""));
+        assert!(body.contains("\"stream\":true"));
+        assert!(body.contains("\"modalities\":[\"text\",\"audio\"]"));
+        assert!(body.contains("say \\\"hi\\\""));
+        assert!(!body.contains("QWEN_API_KEY"));
+    }
+
+    #[test]
+    fn json_escape_escapes_quotes_and_controls() {
+        assert_eq!(json_escape("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
+        assert_eq!(json_escape("\u{1}"), "\\u0001");
+        assert_eq!(json_escape("ok"), "ok");
+    }
+
+    fn temp_song_dir(tag: &str, files: &[&str]) -> PathBuf {
+        let dir = env::temp_dir().join(format!("announce-songs-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for f in files {
+            fs::write(dir.join(f), b"id3").unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn song_resolves_exact_stem_case_insensitively() {
+        let dir = temp_song_dir("exact", &["bubblegum-bolt.mp3", "amber-drift.mp3"]);
+        assert!(resolve_song_in(&dir, "bubblegum-bolt")
+            .unwrap()
+            .ends_with("bubblegum-bolt.mp3"));
+        assert!(resolve_song_in(&dir, "BUBBLEGUM-BOLT")
+            .unwrap()
+            .ends_with("bubblegum-bolt.mp3"));
+        // full filename with extension also matches
+        assert!(resolve_song_in(&dir, "amber-drift.mp3")
+            .unwrap()
+            .ends_with("amber-drift.mp3"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn song_substring_matches_uniquely_and_errors_when_ambiguous() {
+        let dir = temp_song_dir(
+            "partial",
+            &["ambient-cafe.mp3", "ambient-clock-ticking.mp3", "lullaby.mp3"],
+        );
+        // unique substring
+        assert!(resolve_song_in(&dir, "cafe").unwrap().ends_with("ambient-cafe.mp3"));
+        // ambiguous substring
+        let err = resolve_song_in(&dir, "ambient").unwrap_err();
+        assert!(err.contains("ambiguous song 'ambient'"), "{err}");
+        // unknown
+        let err = resolve_song_in(&dir, "nope").unwrap_err();
+        assert!(err.contains("unknown song 'nope'"), "{err}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn song_skips_hidden_files() {
+        let dir = temp_song_dir("hidden", &[".secret-song.mp3", "visible.mp3"]);
+        // hidden files never match, even exactly
+        assert!(resolve_song_in(&dir, "secret-song").is_err());
+        assert!(resolve_song_in(&dir, "visible").is_ok());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn song_absolute_path_only_under_library() {
+        let dir = temp_song_dir("abspath", &["inside.mp3"]);
+        let inside = dir.join("inside.mp3");
+        // resolve_song_in canonicalizes (macOS /var → /private/var), so compare canonically
+        assert_eq!(
+            resolve_song_in(&dir, inside.to_str().unwrap()).unwrap(),
+            inside.canonicalize().unwrap()
+        );
+
+        // outside the library → refused
+        let outside = temp_song_dir("outside-lib", &["outside.mp3"]);
+        let opath = outside.join("outside.mp3");
+        let err = resolve_song_in(&dir, opath.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("must live under"), "{err}");
+
+        // missing path → not found
+        assert!(resolve_song_in(&dir, "/no/such/file.mp3").is_err());
+        // non-mp3 under the library → refused
+        fs::write(dir.join("notes.txt"), b"hi").unwrap();
+        let err = resolve_song_in(&dir, dir.join("notes.txt").to_str().unwrap()).unwrap_err();
+        assert!(err.contains("not an .mp3"), "{err}");
+
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn audio_from_line_decodes_one_chunk_and_skips_non_audio() {
+        assert_eq!(
+            audio_from_line("{\"choices\":[{\"delta\":{\"audio\":{\"data\":\"aGVsbG8=\"}}}]}")
+                .unwrap(),
+            b"hello"
+        );
+        assert_eq!(
+            audio_from_line("{\"usage\":{}}"),
+            None,
+        );
+        assert_eq!(
+            audio_from_line("{\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}"),
+            None
+        );
+    }
+
+    fn temp_pid_path(tag: &str) -> PathBuf {
+        let p = env::temp_dir().join(format!("announce-pids-test-{}-{tag}", std::process::id()));
+        let _ = fs::remove_file(&p);
+        p
+    }
+
+    #[test]
+    fn pid_registry_roundtrip_parse_and_remove() {
+        let path = temp_pid_path("rt");
+        // empty registry → parse yields nothing
+        assert!(parse_pid_lines("").is_empty());
+
+        record_pid(&path, 101, "afplay");
+        record_pid(&path, 202, "ffplay");
+        assert_eq!(
+            parse_pid_lines(&fs::read_to_string(&path).unwrap()),
+            vec![(101, "afplay".to_string()), (202, "ffplay".to_string())]
+        );
+
+        remove_pid(&path, 101);
+        assert_eq!(
+            parse_pid_lines(&fs::read_to_string(&path).unwrap()),
+            vec![(202, "ffplay".to_string())]
+        );
+        // last entry removed → file is deleted (nothing playing next time)
+        remove_pid(&path, 202);
+        assert!(!path.exists());
+        // removing from a missing file is a no-op
+        remove_pid(&path, 202);
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn pid_parse_skips_malformed_lines() {
+        let entries = parse_pid_lines("12 afplay\nnot-a-pid ffplay\n\n99 lone-pid extra\nabc\n");
+        assert_eq!(entries, vec![(12, "afplay".to_string()), (99, "lone-pid".to_string())]);
+    }
+
+    #[test]
+    fn player_name_check_rejects_non_players() {
+        assert!(is_player_name("ffplay"));
+        assert!(is_player_name("afplay"));
+        assert!(is_player_name("AFPLAY")); // case-insensitive
+        assert!(is_player_name("/usr/bin/afplay")); // full path form
+        assert!(is_player_name("/opt/homebrew/bin/ffplay"));
+        // reused PID now owned by something else → rejected
+        assert!(!is_player_name("sh"));
+        assert!(!is_player_name("/bin/zsh"));
+        assert!(!is_player_name("announce"));
+        assert!(!is_player_name(""));
+        // basename helper
+        assert_eq!(comm_basename("/usr/bin/afplay"), "afplay");
+        assert_eq!(comm_basename("ffplay"), "ffplay");
+    }
+
+    #[test]
+    fn stop_playback_with_no_registry_reports_nothing() {
+        // No pid file for this test's PID-space → nothing playing.
+        let _ = fs::remove_file(pid_file());
+        assert_eq!(stop_playback(), "nothing playing");
+    }
+
+    #[test]
+    fn stop_never_targets_self_parent_or_zero() {
+        // PID 0 would signal this process's whole group — always forbidden.
+        assert!(is_forbidden_target(0, 42, Some(7)));
+        assert!(is_forbidden_target(0, 42, None));
+        // own PID
+        assert!(is_forbidden_target(42, 42, Some(7)));
+        assert!(is_forbidden_target(42, 42, None));
+        // parent PID
+        assert!(is_forbidden_target(7, 42, Some(7)));
+        // unknown parent (ps failed) → parent check degrades, others still hold
+        assert!(!is_forbidden_target(7, 42, None));
+        // a real player PID is never forbidden
+        assert!(!is_forbidden_target(999, 42, Some(7)));
+        assert!(!is_forbidden_target(999, 42, None));
+    }
+
+    /// Manual check (`cargo test -- --ignored`): run the real --background
+    /// pipeline (read celebrate page → inject text + style) for aurora AND
+    /// crt, write the temp pages, WITHOUT opening a browser. Asserts each
+    /// carries its own keyframes + the transparent html,body override, and
+    /// that the two pages' CSS actually differs.
+    #[test]
+    #[ignore]
+    fn generates_temp_page_with_background_style() {
+        let src = celebrate_path().expect("celebrate page");
+        let html = fs::read_to_string(&src).expect("read celebrate page");
+        let mut pages = Vec::new();
+        for (bg, keyframes) in [("aurora", "announce-aurora"), ("crt", "announce-scan")] {
+            let css = backgrounds::resolve(bg).unwrap_or_else(|e| panic!("{bg}: {e}"));
+            let patched = inject_background(&inject_text(&html, "background check"), css);
+            let path = env::temp_dir().join(format!("announce-{bg}-check.html"));
+            fs::write(&path, &patched).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+            let out = fs::read_to_string(&path).unwrap();
+            assert!(out.contains("<style>"), "{bg}: no style block injected");
+            assert!(out.contains("announce-bg"), "{bg}: no background layer css");
+            assert!(out.contains(keyframes), "{bg}: missing its keyframes");
+            assert!(
+                out.contains("html,body{background:transparent"),
+                "{bg}: missing transparent body override"
+            );
+            assert!(out.contains("</body>"), "{bg}: closing </body> lost");
+            assert_eq!(out.matches("</body>").count(), 1);
+            pages.push((bg, out));
+        }
+        // the two rendered pages must not carry identical background CSS
+        assert_ne!(pages[0].1, pages[1].1, "aurora and crt pages identical");
+        assert!(!pages[0].1.contains("announce-scan"), "aurora page got crt keyframes");
+        assert!(!pages[1].1.contains("announce-aurora"), "crt page got aurora keyframes");
+        for (bg, _) in &pages {
+            println!("temp page written: {}", env::temp_dir().join(format!("announce-{bg}-check.html")).display());
+        }
+    }
+}
+
+#[cfg(test)]
+mod profile_text_tests {
+    use super::*;
+
+    #[test]
+    fn percent_encode_keeps_unreserved_and_escapes_the_rest() {
+        assert_eq!(percent_encode("Ab9-_.~"), "Ab9-_.~");
+        assert_eq!(percent_encode("A b/é&="), "A%20b%2F%C3%A9%26%3D");
+    }
+
+    #[test]
+    fn redirect_page_escapes_script_breakers() {
+        let html = redirect_page("file:///x.html#banner-text=</script>\"\\");
+        assert!(!html.contains("</script>\""), "script element can be closed: {html}");
+        assert!(html.contains("\\u003c/script>"));
+        assert!(html.contains("location.replace("));
+    }
+}
