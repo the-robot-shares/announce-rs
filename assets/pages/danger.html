@@ -39,7 +39,7 @@ document.getElementById('banner').innerHTML =
   '🔥 ' + text.replace(/</g,'&lt;') + ' 🔥<span class="sub">' + sub.replace(/</g,'&lt;') + '</span>';
 
 const c=document.getElementById('fx'),x=c.getContext('2d');
-let W,H;function rs(){W=c.width=innerWidth;H=c.height=innerHeight}rs();addEventListener('resize',rs);
+let W,H;
 const R=(a,b)=>a+Math.random()*(b-a);
 const REDUCED=matchMedia('(prefers-reduced-motion: reduce)').matches;
 // flame/ember particles rise from the bottom edge, shrink and cool from white-yellow to deep red
@@ -61,8 +61,13 @@ if(REDUCED){
     g.addColorStop(0,`rgba(255,${(200*l+40)|0},${(60*l)|0},${alpha*(.5*l+.1)})`);
     g.addColorStop(1,'rgba(160,10,0,0)');
     x.fillStyle=g;x.beginPath();x.arc(f.x,f.y,f.r,0,7);x.fill()};
-  for(let i=0;i<40;i++){const f=new Flame();f.y=H-R(0,60);f.life=R(.5,1);draw(f,.7)}
+  // Resizing resets the canvas (a width assignment clears it), so the whole
+  // static bed must be redrawn at the new size, not just re-sized.
+  const staticBed=()=>{W=c.width=innerWidth;H=c.height=innerHeight;
+    for(let i=0;i<40;i++){const f=new Flame();f.y=H-R(0,60);f.life=R(.5,1);draw(f,.7)}};
+  staticBed();addEventListener('resize',staticBed);
 }else{
+function rs(){W=c.width=innerWidth;H=c.height=innerHeight}rs();addEventListener('resize',rs);
 function frame(t){requestAnimationFrame(frame);if(t-last<16)return;last=t;
  x.globalCompositeOperation='source-over';x.fillStyle='rgba(20,5,5,.22)';x.fillRect(0,0,W,H);
  x.globalCompositeOperation='lighter';

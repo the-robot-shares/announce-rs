@@ -4,6 +4,7 @@ use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ExitCode, Stdio};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 mod backgrounds;
@@ -130,17 +131,27 @@ impl AnnounceOpts {
 }
 
 /// Pure warning decision so tests stay hermetic: `Some(message)` when a
-/// speech-on announcement uses an undocumented voice id. The message names
-/// the RESOLVED model (env `DASHSCOPE_TTS_MODEL` / config `model` may
-/// differ from the default — the documented voice list is per-model).
+/// speech-on announcement uses a voice id whose documented status is
+/// uncertain. The documented list (`config::KNOWN_VOICES`) describes the
+/// DEFAULT model; for any other resolved model the list cannot say whether
+/// the voice is valid, so the message says it cannot be checked instead of
+/// implying the voice is wrong.
 fn voice_warning(voice: bool, voice_id: &str, model: &str) -> Option<String> {
-    if !voice || config::is_known_voice(voice_id) {
+    if !voice {
+        return None;
+    }
+    if model != config::DEFAULT_TTS_MODEL {
+        return Some(format!(
+            "voice: '{voice_id}' on model {model} — the documented voice list is for {} only, so this voice cannot be checked here; using it anyway",
+            config::DEFAULT_TTS_MODEL
+        ));
+    }
+    if config::is_known_voice(voice_id) {
         return None;
     }
     Some(format!(
-        "voice: '{}' is not in the documented voice list for {} (documented: {}); using it anyway",
+        "voice: '{}' is not in the documented voice list for {model} (documented: {}); using it anyway",
         voice_id,
-        model,
         config::KNOWN_VOICES.join(", ")
     ))
 }
@@ -469,7 +480,9 @@ fn sweep_stale_page_dirs(temp: &Path) {
             continue;
         }
         let Ok(meta) = entry.metadata() else { continue };
-        let Ok(modified) = meta.modified() else { continue };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
         if now
             .duration_since(modified)
             .map(|age| age >= STALE_AFTER)
@@ -911,6 +924,10 @@ fn play_ding(volume_pct: u64) {
     }
 }
 
+/// One-up counter so two staging calls in the SAME process (concurrent
+/// threads) never share a staging path — process id alone would race.
+static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Stage `ding.wav` for playback. Concurrent announcements must never see a
 /// half-written file and temp must not fill with stale copies, so: write to
 /// a process-unique temp name, then atomically rename onto ONE stable
@@ -918,10 +935,17 @@ fn play_ding(volume_pct: u64) {
 /// swaps the directory entry, not the open inode), and no files accumulate.
 fn prepare_ding() -> Result<PathBuf, String> {
     let dir = env::temp_dir();
-    let staged = dir.join(format!("announce-ding-{}.wav.tmp", std::process::id()));
+    let staged = dir.join(format!(
+        "announce-ding-{}-{}.wav.tmp",
+        std::process::id(),
+        STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     let content = dir.join("announce-ding.wav");
-    fs::write(&staged, DING_WAV_BYTES)
-        .map_err(|e| format!("cannot write {}: {e}", staged.display()))?;
+    fs::write(&staged, DING_WAV_BYTES).map_err(|e| {
+        // A failed write (disk full) can leave a partial file behind.
+        let _ = fs::remove_file(&staged);
+        format!("cannot write {}: {e}", staged.display())
+    })?;
     fs::rename(&staged, &content).map_err(|e| {
         let _ = fs::remove_file(&staged);
         format!("cannot stage {}: {e}", content.display())
@@ -1744,13 +1768,16 @@ fn run_config(args: &[String]) -> ExitCode {
 /// would leave scripts trusting output that was never produced.
 fn config_print() -> ExitCode {
     match config::Config::load() {
-        Ok(c) => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&c.to_value()).unwrap_or_default()
-            );
-            ExitCode::SUCCESS
-        }
+        Ok(c) => match serde_json::to_string_pretty(&c.to_value()) {
+            Ok(json) => {
+                println!("{json}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("announce: cannot serialize config: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Err(e) => {
             eprintln!("announce: {e}");
             ExitCode::FAILURE
@@ -2416,6 +2443,10 @@ mod tests {
         prepared_path: PathBuf,
     }
 
+    /// Per-call unique suffix for test WAV paths — process id alone would
+    /// collide if two tests in this process ran concurrently.
+    static RECORDER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     impl Recorder {
         fn new(fail_prepare: bool) -> Recorder {
             Recorder {
@@ -2424,8 +2455,9 @@ mod tests {
                 fail_page_url: false,
                 fail_open: false,
                 prepared_path: env::temp_dir().join(format!(
-                    "announce-ordering-test-{}.wav",
-                    std::process::id()
+                    "announce-ordering-test-{}-{}.wav",
+                    std::process::id(),
+                    RECORDER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 )),
             }
         }
@@ -2670,7 +2702,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             rec.events,
-            vec!["page:danger".to_string(), "open".to_string(), "stream".to_string()],
+            vec![
+                "page:danger".to_string(),
+                "open".to_string(),
+                "stream".to_string()
+            ],
             "ding=false must not ding in the danger flow"
         );
     }
@@ -2715,12 +2751,28 @@ mod tests {
     fn voice_warning_fires_only_for_voice_on_with_unknown_id() {
         // Speech off: never warn, whatever the voice id.
         assert!(voice_warning(false, "Totally-Bogus", "qwen3-omni-flash").is_none());
-        // Speech on, documented voice: no warning.
+        assert!(voice_warning(false, "Cherry", "some-other-model").is_none());
+        // Speech on, documented voice, default model: no warning.
         assert!(voice_warning(true, "Cherry", "qwen3-omni-flash").is_none());
-        // Speech on, unknown voice: warn, and name the RESOLVED model.
+        // Speech on, unknown voice, default model: warn, and name the model.
+        let w = voice_warning(true, "Totally-Bogus", "qwen3-omni-flash").unwrap();
+        assert!(
+            w.contains("not in the documented voice list"),
+            "warning: {w}"
+        );
+        assert!(w.contains("Totally-Bogus"), "warning: {w}");
+        // Another model: the known-voice list does not apply — say it cannot
+        // be checked, never imply the voice is wrong (even a known voice).
         let w = voice_warning(true, "Totally-Bogus", "some-other-model").unwrap();
+        assert!(w.contains("cannot be checked"), "warning: {w}");
+        assert!(
+            !w.contains("not in the documented voice list"),
+            "warning: {w}"
+        );
         assert!(w.contains("some-other-model"), "warning: {w}");
         assert!(w.contains("Totally-Bogus"), "warning: {w}");
+        let w = voice_warning(true, "Cherry", "some-other-model").unwrap();
+        assert!(w.contains("cannot be checked"), "warning: {w}");
     }
 
     #[test]
@@ -2730,12 +2782,24 @@ mod tests {
         assert_eq!(path, env::temp_dir().join("announce-ding.wav"));
         let bytes = fs::read(&path).expect("read staged ding");
         assert_eq!(bytes, DING_WAV_BYTES);
-        // Staging copy is gone — nothing accumulates in temp.
-        let staged = env::temp_dir().join(format!(
-            "announce-ding-{}.wav.tmp",
-            std::process::id()
-        ));
-        assert!(!staged.exists(), "staging file left behind: {}", staged.display());
+        // Staging copies are gone — nothing accumulates in temp (staged
+        // names carry a per-call counter after the pid, so match by prefix).
+        let staged_prefix = format!("announce-ding-{}-", std::process::id());
+        let leftovers: Vec<std::path::PathBuf> = fs::read_dir(env::temp_dir())
+            .expect("list temp dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().starts_with(&staged_prefix))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "staging files left behind: {:?}",
+            leftovers
+        );
         let _ = fs::remove_file(&path);
     }
 
@@ -2752,14 +2816,14 @@ mod tests {
         fs::create_dir_all(&fresh).unwrap();
         let f = std::fs::OpenOptions::new().write(true).open(&old).unwrap();
         let aged = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
-        f.set_times(std::fs::FileTimes::new().set_modified(aged)).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(aged))
+            .unwrap();
         drop(f);
         sweep_stale_page_dirs(&root);
         assert!(!old.exists(), "stale page entry must be swept");
         assert!(fresh.exists(), "fresh page dir must NEVER be swept");
         let _ = fs::remove_dir_all(&root);
     }
-
 
     /// Manual check (`cargo test -- --ignored`): run the real --background
     /// pipeline (read celebrate page → inject text + style) for aurora AND

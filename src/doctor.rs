@@ -266,7 +266,7 @@ pub fn run() -> i32 {
                 pass: false,
                 note: e.clone(),
                 fix: Some(format!(
-                    "{e}; fix the file or delete it to fall back to defaults (announce config path prints the location when HOME is set)"
+                    "{e}; fix the file or delete it to fall back to defaults (announce config path prints the location when ANNOUNCE_CONFIG or HOME is set)"
                 )),
             });
             None
