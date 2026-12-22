@@ -7,9 +7,9 @@
 
 use std::io::{BufRead, Write};
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
-use crate::{announce_text, stop_playback};
+use crate::{AnnounceOpts, PageTarget, RealEffects, run_announcement, stop_playback};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SERVER_NAME: &str = "announce";
@@ -32,6 +32,14 @@ fn tool_definition() -> Value {
                     "type": "boolean",
                     "default": false,
                     "description": "Also speak it with Alibaba TTS"
+                },
+                "voice_id": {
+                    "type": "string",
+                    "description": "TTS voice id for this call (overrides the config voice). Default: Cherry. Unlisted ids are accepted with a warning. Does not turn speech on by itself — pair with voice=true."
+                },
+                "song": {
+                    "type": "string",
+                    "description": "Background song: name (substring match in the song library) or absolute .mp3 path inside the library. Overrides the config song. An invalid song fails the call before any page opens."
                 },
                 "background": {
                     "type": "string",
@@ -105,12 +113,19 @@ pub fn handle_message(msg: &Value) -> Result<Option<Value>, Value> {
     match method {
         "initialize" => Err(result_reply(id, initialize_result())),
         "ping" => Err(result_reply(id, json!({}))),
-        "tools/list" => Err(result_reply(id, json!({ "tools": [tool_definition(), stop_tool_definition()] }))),
+        "tools/list" => Err(result_reply(
+            id,
+            json!({ "tools": [tool_definition(), stop_tool_definition()] }),
+        )),
         "tools/call" => match handle_tools_call(obj.get("params")) {
             Ok(result) => Err(result_reply(id, result)),
             Err((code, message)) => Err(error_reply(id, code, &message)),
         },
-        _ => Err(error_reply(id, -32601, &format!("Method not found: {method}"))),
+        _ => Err(error_reply(
+            id,
+            -32601,
+            &format!("Method not found: {method}"),
+        )),
     }
 }
 
@@ -152,7 +167,9 @@ fn handle_tools_call(params: Option<&Value>) -> Result<Value, (i64, String)> {
     }
 }
 
-/// The existing `announce` tool: open the announcement page, optionally speak.
+/// The existing `announce` tool: run the audio-first announcement (prepare
+/// speech + resolve song first, then ding + open + play; `danger` opens at
+/// once and streams).
 fn handle_announce_call(params: Option<&Value>) -> Result<Value, (i64, String)> {
     let Some(args) = params
         .and_then(|p| p.get("arguments"))
@@ -188,39 +205,68 @@ fn handle_announce_call(params: Option<&Value>) -> Result<Value, (i64, String)> 
         }
     };
 
-    if let Some(name) = profile {
-        if background.is_some() {
-            return Err((-32602, "Invalid params: background cannot be combined with profile".into()));
+    let voice_id = match args.get("voice_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => {
+            return Err((-32602, "Invalid params: voice_id must be a string".into()));
         }
-        // Profiles are resolved and opened by name; unknown names come back as
-        // a tool error that lists the known profiles.
-        let result = crate::announce_profile_text(name, text).and_then(|url| {
-            if voice {
-                crate::speak(text)?;
-            }
-            Ok(url)
-        });
-        return Ok(match result {
-            Ok(url) => json!({ "content": [{ "type": "text", "text": url }], "isError": false }),
-            Err(e) => json!({ "content": [{ "type": "text", "text": e }], "isError": true }),
-        });
+    };
+
+    let song_param = match args.get("song") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => {
+            return Err((-32602, "Invalid params: song must be a string".into()));
+        }
+    };
+
+    if profile.is_some() && background.is_some() {
+        return Err((
+            -32602,
+            "Invalid params: background cannot be combined with profile".into(),
+        ));
     }
 
-    match announce_text(text, voice, background) {
+    // Tool-level failures from here on (config, song) are reported as
+    // isError results — they are call failures, not protocol errors.
+    fn tool_error(msg: String) -> Value {
+        json!({ "content": [{ "type": "text", "text": msg }], "isError": true })
+    }
+
+    // Config load + song resolution happen BEFORE any side effect: a broken
+    // config file or an invalid song fails the call without opening anything.
+    let cfg = match crate::config::Config::load() {
+        Ok(c) => c,
+        Err(e) => return Ok(tool_error(e)),
+    };
+    let song_spec = song_param.map(str::to_string).or_else(|| cfg.song.clone());
+    let song_path = match song_spec.as_deref() {
+        Some(s) => match crate::resolve_song(s) {
+            Ok(p) => Some(p),
+            Err(e) => return Ok(tool_error(e)),
+        },
+        None => None,
+    };
+    let opts = AnnounceOpts::resolve(voice, voice_id, &cfg);
+    let target = match profile {
+        Some(name) => PageTarget::Profile { name },
+        None => PageTarget::Celebrate { background },
+    };
+
+    match run_announcement(&mut RealEffects, text, target, song_path.as_deref(), &opts) {
         Ok(url) => Ok(json!({
             "content": [{ "type": "text", "text": url }],
             "isError": false
         })),
-        Err(e) => Ok(json!({
-            "content": [{ "type": "text", "text": e }],
-            "isError": true
-        })),
+        Err(e) => Ok(tool_error(e)),
     }
 }
 
 /// Serve MCP over stdin/stdout until stdin closes. Always exit 0 (a clean
 /// EOF shutdown is success; per-line errors were already reported inline).
-pub fn run() -> i32 {    let stdin = std::io::stdin();
+pub fn run() -> i32 {
+    let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     eprintln!("announce mcp: serving on stdio");
     for line in stdin.lock().lines() {
@@ -251,12 +297,22 @@ mod tests {
         json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
     }
 
+    /// Point ANNOUNCE_CONFIG at a nonexistent path so unit tests never read
+    /// the real ~/.config (same literal in every test → concurrent sets are
+    /// harmless).
+    fn test_config_isolated() {
+        unsafe {
+            std::env::set_var(
+                "ANNOUNCE_CONFIG",
+                "/nonexistent/announce-mcp-test/config.json",
+            );
+        }
+    }
+
     #[test]
     fn initialize_replies_with_protocol_capabilities_and_version() {
-        let reply = handle_line(
-            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
-        )
-        .unwrap();
+        let reply =
+            handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#).unwrap();
         assert_eq!(reply["jsonrpc"], "2.0");
         assert_eq!(reply["id"], 1);
         let result = &reply["result"];
@@ -289,6 +345,8 @@ mod tests {
         assert_eq!(schema["properties"]["text"]["type"], "string");
         assert_eq!(schema["properties"]["voice"]["type"], "boolean");
         assert_eq!(schema["properties"]["voice"]["default"], false);
+        assert_eq!(schema["properties"]["voice_id"]["type"], "string");
+        assert_eq!(schema["properties"]["song"]["type"], "string");
         assert_eq!(schema["properties"]["background"]["type"], "string");
         assert_eq!(schema["required"], json!(["text"]));
         // stop: no-argument tool
@@ -305,20 +363,32 @@ mod tests {
         // shared stop path reports "nothing playing".
         let _ = std::fs::remove_file(crate::pid_file());
         let reply = handle_line(
-            &req(Value::from(7), "tools/call", json!({"name":"stop","arguments":{}}))
-                .to_string(),
+            &req(
+                Value::from(7),
+                "tools/call",
+                json!({"name":"stop","arguments":{}}),
+            )
+            .to_string(),
         )
         .unwrap();
         assert_eq!(reply["result"]["isError"], false);
         let text = reply["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text == "nothing playing" || text.starts_with("stopped "), "{text}");
+        assert!(
+            text == "nothing playing" || text.starts_with("stopped "),
+            "{text}"
+        );
     }
 
     #[test]
     fn unknown_method_is_method_not_found() {
         let reply = handle_line(r#"{"jsonrpc":"2.0","id":3,"method":"resources/list"}"#).unwrap();
         assert_eq!(reply["error"]["code"], -32601);
-        assert!(reply["error"]["message"].as_str().unwrap().contains("resources/list"));
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("resources/list")
+        );
         assert!(reply.get("result").is_none());
     }
 
@@ -338,8 +408,12 @@ mod tests {
     #[test]
     fn tools_call_missing_text_is_invalid_params() {
         let reply = handle_line(
-            &req(Value::from(4), "tools/call", json!({"name":"announce","arguments":{}}))
-                .to_string(),
+            &req(
+                Value::from(4),
+                "tools/call",
+                json!({"name":"announce","arguments":{}}),
+            )
+            .to_string(),
         )
         .unwrap();
         assert_eq!(reply["error"]["code"], -32602);
@@ -348,15 +422,21 @@ mod tests {
     #[test]
     fn tools_call_unknown_tool_is_tool_level_error_result() {
         let reply = handle_line(
-            &req(Value::from(5), "tools/call", json!({"name":"nope","arguments":{"text":"x"}}))
-                .to_string(),
+            &req(
+                Value::from(5),
+                "tools/call",
+                json!({"name":"nope","arguments":{"text":"x"}}),
+            )
+            .to_string(),
         )
         .unwrap();
         assert_eq!(reply["result"]["isError"], true);
-        assert!(reply["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("unknown tool"));
+        assert!(
+            reply["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("unknown tool")
+        );
     }
 
     #[test]
@@ -380,6 +460,40 @@ mod tests {
         assert!(handle_line("[1,2,3]").is_none());
         assert!(handle_line("42").is_none());
     }
+
+    #[test]
+    fn tools_call_bad_voice_id_or_song_type_is_invalid_params() {
+        test_config_isolated();
+        for prop in ["voice_id", "song"] {
+            let mut params = json!({"name":"announce","arguments":{"text":"x"}});
+            params["arguments"][prop] = json!(7);
+            let reply =
+                handle_line(&req(Value::from(12), "tools/call", params).to_string()).unwrap();
+            assert_eq!(reply["error"]["code"], -32602, "{prop}");
+        }
+    }
+
+    #[test]
+    fn tools_call_invalid_song_is_tool_error_before_any_page_side_effect() {
+        test_config_isolated();
+        let reply = handle_line(
+            &req(
+                Value::from(13),
+                "tools/call",
+                json!({"name":"announce","arguments":{"text":"x","song":"definitely-not-a-real-song"}}),
+            )
+            .to_string(),
+        )
+        .unwrap();
+        // Tool-level failure (isError result), reported before any page is
+        // opened — song resolution happens before the effects run.
+        assert_eq!(reply["result"]["isError"], true);
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("unknown song") || text.contains("cannot read song library"),
+            "{text}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -392,7 +506,15 @@ mod profile_tests {
         assert_eq!(schema["properties"]["profile"]["type"], "string");
         assert_eq!(
             schema["properties"]["profile"]["enum"],
-            json!(["danger", "celebration", "bubbles", "hourglass", "clock", "split-flap", "melt"])
+            json!([
+                "danger",
+                "celebration",
+                "bubbles",
+                "hourglass",
+                "clock",
+                "split-flap",
+                "melt"
+            ])
         );
         assert_eq!(schema["required"], json!(["text"]));
     }

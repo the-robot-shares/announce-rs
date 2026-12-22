@@ -26,7 +26,6 @@ use std::path::Path;
 use std::process::Command;
 
 const DEFAULT_SPEECH_BASE: &str = "https://dashscope-intl.aliyuncs.com";
-const DEFAULT_TTS_MODEL: &str = "qwen3-omni-flash";
 
 use crate::SONG_LIBRARY;
 
@@ -40,12 +39,16 @@ fn trim_base(s: &str) -> String {
     }
 }
 
-/// Effective TTS model name: env override or the built-in default.
+/// Effective TTS model for this check — the SAME resolution speak uses:
+/// explicit override, then `DASHSCOPE_TTS_MODEL`, then the config `model`,
+/// then the default.
 fn effective_model(override_val: Option<&str>) -> String {
-    match override_val.map(str::trim) {
-        Some(v) if !v.is_empty() => v.to_string(),
-        _ => DEFAULT_TTS_MODEL.to_string(),
-    }
+    let cfg = crate::config::Config::load().ok();
+    crate::config::effective_tts_model(
+        override_val,
+        cfg.as_ref().and_then(|c| c.model.as_deref()),
+        std::env::var("DASHSCOPE_TTS_MODEL").ok().as_deref(),
+    )
 }
 
 /// 2xx counts as "endpoint reachable and accepted the key".
@@ -87,8 +90,12 @@ fn probe_speech_endpoint(base: &str, key: &str) -> Result<u16, String> {
         key, url
     );
     let cfg_path = std::env::temp_dir().join(format!("announce-doctor-{}.cfg", std::process::id()));
-    fs::write(&cfg_path, cfg)
-        .map_err(|e| format!("could not write curl config file ({}), endpoint not probed", e))?;
+    fs::write(&cfg_path, cfg).map_err(|e| {
+        format!(
+            "could not write curl config file ({}), endpoint not probed",
+            e
+        )
+    })?;
     let out = Command::new("curl").arg("--config").arg(&cfg_path).output();
     let _ = fs::remove_file(&cfg_path);
     let out = out.map_err(|e| format!("curl not runnable ({}) — endpoint not probed", e))?;
@@ -105,7 +112,9 @@ fn probe_speech_endpoint(base: &str, key: &str) -> Result<u16, String> {
 /// Present-and-non-empty check for one env var. Never reads the value into
 /// output — only a boolean escapes.
 fn key_present(var: &str) -> bool {
-    std::env::var(var).map(|v| !v.trim().is_empty()).unwrap_or(false)
+    std::env::var(var)
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
 }
 
 struct Check {
@@ -148,18 +157,34 @@ pub fn run() -> i32 {
         },
     });
 
-    // 2. Speech model
+    // 2. Speech model (a broken config file fails this check)
+    let cfg_loaded = crate::config::Config::load();
     let model = effective_model(std::env::var("DASHSCOPE_TTS_MODEL").ok().as_deref());
-    let from_env = std::env::var("DASHSCOPE_TTS_MODEL").ok().filter(|v| !v.trim().is_empty()).is_some();
+    let from_env = std::env::var("DASHSCOPE_TTS_MODEL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .is_some();
+    let (pass, source) = match &cfg_loaded {
+        Err(e) => (false, format!("config error: {e}")),
+        Ok(c) => {
+            let pass = true;
+            let source = if from_env {
+                "(from DASHSCOPE_TTS_MODEL)".to_string()
+            } else if c.model.is_some() {
+                "(from config)".to_string()
+            } else {
+                "(default; set DASHSCOPE_TTS_MODEL or the config model key to override)".to_string()
+            };
+            (pass, source)
+        }
+    };
     checks.push(Check {
         name: "speech model",
-        pass: true,
-        note: format!(
-            "{} {}",
-            model,
-            if from_env { "(from DASHSCOPE_TTS_MODEL)" } else { "(default; set DASHSCOPE_TTS_MODEL to override)" }
-        ),
-        fix: None,
+        pass,
+        note: format!("{model} {source}"),
+        fix: cfg_loaded
+            .err()
+            .map(|e| format!("fix the config file: {e}")),
     });
 
     // 3. Speech endpoint
@@ -235,11 +260,16 @@ pub fn run() -> i32 {
     // Report + walkthrough
     let mut all_required = true;
     for c in &checks {
-        println!("[{}] {:<16} {}", if c.pass { "PASS" } else { "MISS" }, c.name, c.note);
-        if !c.pass {
-            if let Some(fix) = &c.fix {
-                println!("     fix: {}", fix);
-            }
+        println!(
+            "[{}] {:<16} {}",
+            if c.pass { "PASS" } else { "MISS" },
+            c.name,
+            c.note
+        );
+        if !c.pass
+            && let Some(fix) = &c.fix
+        {
+            println!("     fix: {}", fix);
         }
     }
     for (i, c) in checks.iter().enumerate() {
@@ -254,7 +284,9 @@ pub fn run() -> i32 {
         println!("All required checks pass. (Music key is advisory.)");
         0
     } else {
-        println!("One or more required checks (speech key, speech model, speech endpoint, song library) failed — apply the fix lines above.");
+        println!(
+            "One or more required checks (speech key, speech model, speech endpoint, song library) failed — apply the fix lines above."
+        );
         1
     }
 }
@@ -272,11 +304,15 @@ mod tests {
     }
 
     #[test]
-    fn model_default_and_override() {
-        assert_eq!(effective_model(None), "qwen3-omni-flash");
-        assert_eq!(effective_model(Some("")), "qwen3-omni-flash");
-        assert_eq!(effective_model(Some("  ")), "qwen3-omni-flash");
-        assert_eq!(effective_model(Some(" qwen3-tts-flash ")), "qwen3-tts-flash");
+    // The default/env/config resolution of effective_model is covered hermetically
+    // by config.rs's model_resolution_precedence_cli_env_config_default (this test
+    // only pins the explicit-override branch, which wins over any env/config value).
+    #[test]
+    fn model_explicit_override_wins() {
+        assert_eq!(
+            effective_model(Some(" qwen3-tts-flash ")),
+            "qwen3-tts-flash"
+        );
     }
 
     #[test]
@@ -290,7 +326,8 @@ mod tests {
 
     #[test]
     fn counts_non_hidden_mp3s_only() {
-        let root = std::env::temp_dir().join(format!("announce-doctor-test-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("announce-doctor-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("sub")).unwrap();
         fs::create_dir_all(root.join(".hidden-dir")).unwrap();
@@ -306,6 +343,9 @@ mod tests {
 
     #[test]
     fn missing_dir_counts_zero() {
-        assert_eq!(count_mp3s(Path::new("/nonexistent/announce-doctor-probe")), 0);
+        assert_eq!(
+            count_mp3s(Path::new("/nonexistent/announce-doctor-probe")),
+            0
+        );
     }
 }
