@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>🎉 Done!</title>
+<style>
+  html,body{margin:0;height:100%;background:#0b0e1a;overflow:hidden;font-family:-apple-system,'Segoe UI',sans-serif}
+  #banner{position:fixed;left:50%;top:38%;transform:translate(-50%,-50%);z-index:10;
+    color:#fff;text-align:center;font-size:clamp(22px,4.5vw,44px);font-weight:700;
+    text-shadow:0 2px 18px rgba(0,0,0,.7),0 0 34px rgba(120,160,255,.55);
+    padding:18px 34px;border-radius:16px;background:rgba(10,14,30,.55);
+    backdrop-filter:blur(6px);max-width:86vw;white-space:pre-wrap}
+  #banner .sub{display:block;margin-top:10px;font-size:clamp(13px,1.8vw,18px);font-weight:400;color:#9fb4ff}
+</style>
+</head>
+<body>
+<div id="banner"></div>
+<canvas id="fx"></canvas>
+<script>
+// Params come from the URL fragment (#banner-text=...) because browsers drop
+// ?query strings on file:// URLs. A ?query is accepted too (http(s) usage).
+const raw = location.hash || location.search;
+const p = new URLSearchParams(raw.replace(/^[?#]/, ''));
+const text = p.get('banner-text') || p.get('banner_text') || 'Ready!';
+const sub = p.get('sub-text') || p.get('sub_text') || new Date().toLocaleString();
+document.getElementById('banner').innerHTML =
+  text.replace(/</g,'&lt;') + '<span class="sub">'+sub.replace(/</g,'&lt;')+'</span>';
+
+const c=document.getElementById('fx'),x=c.getContext('2d');
+let W,H;function rs(){W=c.width=innerWidth;H=c.height=innerHeight}rs();addEventListener('resize',rs);
+const COLORS=['#ff5470','#ffd166','#06d6a0','#4cc9f0','#b388ff','#ff9e64'];
+const R=(a,b)=>a+Math.random()*(b-a);
+class Rocket{constructor(){this.x=R(W*.15,W*.85);this.y=H;this.vy=R(9,13);this.y0=R(H*.16,H*.5);this.c=COLORS[R(0,COLORS.length)|0];this.t=[]}
+ step(){this.y-=this.vy;this.t.push({x:this.x,y:this.y,a:.5});if(this.t.length>9)this.t.shift();return this.y>this.y0}}
+class Spark{constructor(x,y,c){this.x=x;this.y=y;const a=R(0,Math.PI*2),s=R(1.5,6.5);this.vx=Math.cos(a)*s;this.vy=Math.sin(a)*s;this.c=c;this.life=1}
+ step(){this.x+=this.vx;this.y+=this.vy;this.vy+=.045;this.vx*=.985;this.vy*=.985;this.life-=.013;return this.life>0}}
+let rockets=[],sparks=[],last=0;
+function boom(r){for(let i=0;i<90;i++)sparks.push(new Spark(r.x,r.y,r.c))}
+function frame(t){requestAnimationFrame(frame);if(t-last<16)return;last=t;
+ x.globalCompositeOperation='source-over';x.fillStyle='rgba(11,14,26,.28)';x.fillRect(0,0,W,H);
+ x.globalCompositeOperation='lighter';
+ if(Math.random()<.05&&rockets.length<5)rockets.push(new Rocket());
+ rockets=rockets.filter(r=>{r.step();x.fillStyle=r.c;x.beginPath();x.arc(r.x,r.y,2.6,0,7);x.fill();
+   r.t.forEach(p=>{x.globalAlpha=p.a*.5;x.beginPath();x.arc(p.x,p.y,1.4,0,7);x.fill()});x.globalAlpha=1;
+   if(r.y<=r.y0){boom(r);return false}return true});
+ sparks=sparks.filter(s=>{s.step();x.globalAlpha=Math.max(s.life,0);x.fillStyle=s.c;
+   x.beginPath();x.arc(s.x,s.y,2,0,7);x.fill();x.globalAlpha=1;return s.life>0})}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

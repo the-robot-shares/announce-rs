@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<!--
+  ============================================================================
+  CONTRACT — themed announce page (template: bubbles.html)
+  ============================================================================
+  This page is opened by the announce tooling via a generated redirect page
+  carrying the message in the URL FRAGMENT:
+      clock.html#banner-text=<text>
+  (macOS `open` drops ?query strings on file:// URLs — only the fragment
+  survives. A ?query is accepted too for http(s) usage.)
+
+  WHERE THE TEXT JS LIVES: the single <script> block at the bottom. It reads
+  location.hash, parses banner-text / banner_text (fallback 'Ready!') and
+  sub-text / sub_text (fallback: current timestamp), then renders into
+  #banner. THAT LOGIC IS THE CONTRACT — keep it verbatim when theming.
+
+  WHAT TO SWAP PER THEME (everything else stays):
+    1. <title>
+    2. The theme scene — this page is now FULLY RENDERED: the entire scene
+       (animated dusk backdrop, two parallax bokeh layers, and a brass alarm
+       clock with bells, hammer, legs, dial numerals, tick marks and live
+       hands) is dynamic CSS rendering. There is NO art file, no <img> and
+       no url() anywhere — the theme swap is pure CSS.
+    3. The CSS motion layer (backdrop drift, bokeh drift, second-hand step,
+       bell tick-shake) — pure CSS only, no JS-driven animation, no external
+       requests.
+    4. #banner text-shadow / background tints to match the scene palette
+       (brass / dusk).
+
+  REDUCED MOTION: prefers-reduced-motion: reduce stops every animation but
+  the scene still RENDERS as a fully visible static composition (the clock
+  stands centered with its hands frozen at 10:09, bokeh discs scattered at
+  their base positions) — never a blank page.
+
+  Self-contained single file. Zero external requests.
+  ============================================================================
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>⏰ Clock</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#191031;
+    font-family:-apple-system,'Segoe UI',sans-serif}
+
+  /* ================= Dynamic backdrop: drifting dusk gradient ============= */
+  .sky{position:fixed;inset:-20%;z-index:0;
+    background:
+      radial-gradient(58% 48% at 28% 18%, rgba(255,158,72,.32), transparent 70%),
+      radial-gradient(50% 45% at 78% 60%, rgba(214,88,120,.24), transparent 70%),
+      radial-gradient(46% 42% at 50% 88%, rgba(255,196,110,.20), transparent 70%),
+      linear-gradient(180deg,#150d2b 0%,#2c1a3f 45%,#1c1129 100%);
+    animation:drift 26s ease-in-out infinite alternate;will-change:transform}
+  @keyframes drift{
+    from{transform:translate3d(-2%,-1%,0) scale(1.02)}
+    to  {transform:translate3d(2%,1.5%,0)  scale(1.06)}}
+
+  /* ================= Bokeh discs: 2 parallax depth planes ================= */
+  /* far = small / slow / sharpest, near = large / fast / blurriest */
+  .layer{position:fixed;inset:0;overflow:hidden;pointer-events:none}
+  .l-far {z-index:1}
+  .l-near{z-index:2}
+  .l-near .bokeh{filter:blur(14px)}
+  .l-far  .bokeh{filter:blur(4px)}
+
+  .bokeh{position:absolute;left:var(--x,50%);top:var(--y,50%);
+    width:var(--s,60px);height:var(--s,60px);border-radius:50%;
+    background:radial-gradient(circle at 36% 32%,
+      rgba(255,214,150,var(--o,.5)) 0%,
+      rgba(255,170,110,calc(var(--o,.5) * .55)) 55%,
+      rgba(255,140,90,0) 100%);
+    transform:translate3d(var(--dx,0px),var(--dy,0px),0);
+    animation:float var(--d,18s) ease-in-out infinite alternate;
+    will-change:transform}
+  @keyframes float{
+    from{transform:translate3d(var(--dx,0px),var(--dy,0px),0) scale(1)}
+    to  {transform:translate3d(calc(var(--dx,0px) + var(--fx,26px)),
+              calc(var(--dy,0px) + var(--fy,-34px)),0) scale(1.08)}}
+
+  /* ================= Hero: rendered brass alarm clock ===================== */
+  .clock{position:fixed;left:50%;top:58%;z-index:3;
+    width:min(240px,44vw);aspect-ratio:1;
+    transform:translate(-50%,-50%);
+    display:flex;align-items:center;justify-content:center}
+  .clock-inner{position:relative;width:100%;height:100%}
+
+  /* bells: two brass domes + stems on top of the case */
+  .bell{position:absolute;top:-3.5%;width:30%;height:26%;
+    background:radial-gradient(circle at 38% 26%,#f5d98c 0 18%,#d9a94e 46%,#8a6420 88%);
+    border-radius:50% 50% 12% 12%;transform-origin:50% 100%;
+    box-shadow:inset -2px -4px 8px rgba(70,45,8,.55),0 2px 6px rgba(0,0,0,.35);
+    animation:tickshake 1s steps(1,end) infinite}
+  .bell.l{left:16%;transform:rotate(-16deg)}
+  .bell.r{right:16%;transform:rotate(16deg)}
+  .bell.l::after,.bell.r::after{content:"";position:absolute;left:50%;bottom:-14%;
+    width:22%;height:18%;transform:translateX(-50%);
+    background:linear-gradient(90deg,#f0d080,#8a6420)}
+  @keyframes tickshake{
+    0%{margin-top:0}
+    12%{margin-top:-1.5px}
+    28%{margin-top:1px}
+    44%{margin-top:0}}
+
+  /* hammer between the bells */
+  .hammer{position:absolute;top:-1.5%;left:50%;width:3.5%;height:14%;
+    transform:translateX(-50%);
+    background:linear-gradient(90deg,#a5792c,#e8c470,#a5792c);border-radius:40%}
+  .hammer::after{content:"";position:absolute;top:-26%;left:50%;transform:translateX(-50%);
+    width:170%;aspect-ratio:1;border-radius:50%;
+    background:radial-gradient(circle at 35% 30%,#f0d080,#7a5a24)}
+
+  /* case: brass rim around a cream dial */
+  .case{position:absolute;inset:9% 6% 13% 6%;border-radius:50%;
+    background:conic-gradient(from 210deg,#f3d489,#a5792c,#e8c470,#8a6420,
+      #f3d489,#b3873a,#f3d489);
+    box-shadow:0 14px 34px rgba(10,5,25,.6),
+      inset 0 0 0 2px rgba(255,232,170,.5),
+      inset 0 -8px 18px rgba(70,45,8,.45)}
+  .dial{position:absolute;inset:5.5%;border-radius:50%;
+    background:radial-gradient(circle at 38% 32%,#fff8e6,#f2e2ba 62%,#dcc187 100%);
+    box-shadow:inset 0 4px 14px rgba(90,60,15,.35)}
+  /* hour tick marks: masked repeating-conic ring */
+  .dial::before{content:"";position:absolute;inset:7%;border-radius:50%;
+    background:repeating-conic-gradient(from -1deg at 50% 50%,
+      #6e4f1d 0 2deg, transparent 2deg 30deg);
+    -webkit-mask-image:radial-gradient(circle,transparent 57%,#000 58% 70%,transparent 71%);
+    mask-image:radial-gradient(circle,transparent 57%,#000 58% 70%,transparent 71%)}
+  .num{position:absolute;color:#5a3f14;font-weight:700;line-height:1;
+    font-size:clamp(11px,2.6vw,17px);text-align:center;
+    transform:translate(-50%,-50%)}
+  .num.t{left:50%;top:12%}
+  .num.r{left:88%;top:50%}
+  .num.b{left:50%;top:88%}
+  .num.l{left:12%;top:50%}
+
+  /* hands: base transform = frozen 10:09 pose (the reduced-motion render) */
+  .hand{position:absolute;left:50%;bottom:50%;transform-origin:bottom center;
+    border-radius:6px;z-index:2}
+  .hand.hour{width:5.5%;height:31%;margin-left:-2.75%;
+    background:linear-gradient(180deg,#4a3210,#6e4f1d);
+    transform:rotate(304.5deg);
+    box-shadow:1px 2px 3px rgba(90,60,15,.4)}
+  .hand.min{width:4%;height:42%;margin-left:-2%;
+    background:linear-gradient(180deg,#4a3210,#6e4f1d);
+    transform:rotate(54deg);
+    box-shadow:1px 2px 3px rgba(90,60,15,.4)}
+  .hand.sec{width:1.8%;height:46%;margin-left:-0.9%;
+    background:#b5432a;transform:rotate(0deg);
+    animation:stepsec 60s steps(60,end) 1s infinite;will-change:transform}
+  .hand.sec::after{content:"";position:absolute;left:50%;bottom:-13%;
+    width:520%;aspect-ratio:1;transform:translateX(-50%);border-radius:50%;
+    background:#b5432a}
+  @keyframes stepsec{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
+  .pin{position:absolute;left:50%;top:50%;width:7%;aspect-ratio:1;z-index:3;
+    transform:translate(-50%,-50%);border-radius:50%;
+    background:radial-gradient(circle at 35% 30%,#f3d489,#8a6420)}
+
+  /* legs: angled brass struts + feet under the case */
+  .leg{position:absolute;bottom:1%;width:4%;height:13%;border-radius:4px;
+    background:linear-gradient(90deg,#8a6420,#d9a94e);transform-origin:top center}
+  .leg.l{left:23%;transform:rotate(24deg)}
+  .leg.r{right:23%;transform:rotate(-24deg)}
+  .leg::after{content:"";position:absolute;left:50%;bottom:-12%;
+    width:200%;height:22%;transform:translateX(-50%);border-radius:50%;
+    background:radial-gradient(circle at 35% 30%,#e8c470,#6e4f1d)}
+
+  /* reduced motion: stop every animation, keep the FULL static composition
+     visible (clock centered, hands frozen at 10:09, bokeh at base spots) —
+     never a blank page */
+  @media (prefers-reduced-motion: reduce){
+    .sky,.bokeh,.bell,.hand.sec{animation:none !important}
+  }
+
+  /* --- Banner text: ABOVE all decoration (matches celebrate.html) --- */
+  #banner{position:fixed;left:50%;top:38%;transform:translate(-50%,-50%);z-index:10;
+    color:#fff;text-align:center;font-size:clamp(22px,4.5vw,44px);font-weight:700;
+    text-shadow:0 2px 18px rgba(0,0,0,.7),0 0 34px rgba(255,196,110,.55);
+    padding:18px 34px;border-radius:16px;background:rgba(24,14,28,.55);
+    backdrop-filter:blur(6px);max-width:86vw;white-space:pre-wrap}
+  #banner .sub{display:block;margin-top:10px;font-size:clamp(13px,1.8vw,18px);font-weight:400;color:#ffd9a0}
+</style>
+</head>
+<body>
+
+<!-- Dynamic backdrop: drifting dusk gradient (pure CSS, transform only).
+     Reduced motion keeps it fully rendered. -->
+<div class="sky"></div>
+
+<!-- Pure-CSS bokeh scene: 2 parallax layers. Per-disc custom props:
+     --x/--y base spot, --s size, --o opacity, --d duration, --dx/--dy the
+     static reduced-motion offset, --fx/--fy the animated drift. No JS, no
+     art files, no external requests. -->
+<div class="layer l-far">
+  <div class="bokeh" style="--x:7%;  --y:24%; --s:34px; --o:.38; --d:24s; --dx:0px;   --dy:0px;   --fx:14px; --fy:-18px"></div>
+  <div class="bokeh" style="--x:18%; --y:68%; --s:26px; --o:.30; --d:27s; --dx:6px;   --dy:10px;  --fx:12px; --fy:-14px"></div>
+  <div class="bokeh" style="--x:31%; --y:15%; --s:40px; --o:.34; --d:22s; --dx:-4px;  --dy:6px;   --fx:16px; --fy:-20px"></div>
+  <div class="bokeh" style="--x:45%; --y:82%; --s:30px; --o:.28; --d:25s; --dx:2px;   --dy:-8px;  --fx:10px; --fy:-12px"></div>
+  <div class="bokeh" style="--x:58%; --y:38%; --s:24px; --o:.30; --d:28s; --dx:-8px;  --dy:12px;  --fx:12px; --fy:-16px"></div>
+  <div class="bokeh" style="--x:70%; --y:12%; --s:36px; --o:.36; --d:23s; --dx:4px;   --dy:4px;   --fx:14px; --fy:-18px"></div>
+  <div class="bokeh" style="--x:83%; --y:57%; --s:28px; --o:.30; --d:26s; --dx:-6px;  --dy:8px;   --fx:10px; --fy:-14px"></div>
+  <div class="bokeh" style="--x:93%; --y:30%; --s:32px; --o:.34; --d:24s; --dx:2px;   --dy:-4px;  --fx:14px; --fy:-18px"></div>
+</div>
+
+<div class="layer l-near">
+  <div class="bokeh" style="--x:10%; --y:74%; --s:96px; --o:.34; --d:16s; --dx:0px;   --dy:0px;   --fx:30px; --fy:-38px"></div>
+  <div class="bokeh" style="--x:24%; --y:30%; --s:70px; --o:.28; --d:19s; --dx:8px;   --dy:14px;  --fx:26px; --fy:-32px"></div>
+  <div class="bokeh" style="--x:38%; --y:88%; --s:120px;--o:.30; --d:14s; --dx:-6px;  --dy:8px;   --fx:34px; --fy:-42px"></div>
+  <div class="bokeh" style="--x:62%; --y:20%; --s:84px; --o:.32; --d:17s; --dx:10px;  --dy:-6px;  --fx:28px; --fy:-36px"></div>
+  <div class="bokeh" style="--x:78%; --y:78%; --s:104px;--o:.28; --d:15s; --dx:-10px; --dy:10px;  --fx:32px; --fy:-40px"></div>
+  <div class="bokeh" style="--x:91%; --y:46%; --s:66px; --o:.30; --d:18s; --dx:4px;   --dy:6px;   --fx:24px; --fy:-30px"></div>
+</div>
+
+<!-- Hero: fully rendered brass alarm clock. Bell tick-shake runs on a 1s
+     cycle in lockstep with the stepping second hand. -->
+<div class="clock">
+  <div class="clock-inner">
+    <div class="bell l"></div>
+    <div class="bell r"></div>
+    <div class="hammer"></div>
+    <div class="case">
+      <div class="dial">
+        <span class="num t">12</span><span class="num r">3</span>
+        <span class="num b">6</span><span class="num l">9</span>
+        <div class="hand hour"></div>
+        <div class="hand min"></div>
+        <div class="hand sec"></div>
+        <div class="pin"></div>
+      </div>
+    </div>
+    <div class="leg l"></div>
+    <div class="leg r"></div>
+  </div>
+</div>
+
+<div id="banner"></div>
+
+<script>
+// Params come from the URL fragment (#banner-text=...) because browsers drop
+// ?query strings on file:// URLs. A ?query is accepted too (http(s) usage).
+const raw = location.hash || location.search;
+const p = new URLSearchParams(raw.replace(/^[?#]/, ''));
+const text = p.get('banner-text') || p.get('banner_text') || 'Ready!';
+const sub = p.get('sub-text') || p.get('sub_text') || new Date().toLocaleString();
+document.getElementById('banner').innerHTML =
+  text.replace(/</g,'&lt;') + '<span class="sub">'+sub.replace(/</g,'&lt;')+'</span>';
+</script>
+</body>
+</html>

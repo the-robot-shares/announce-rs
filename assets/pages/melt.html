@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<!--
+  ============================================================================
+  CONTRACT — themed announce page (template: bubbles.html)
+  THEME: melt — melting brass clock draped over a terracotta ledge
+  ============================================================================
+  This page is opened by the announce tooling via a generated redirect page
+  carrying the message in the URL FRAGMENT:
+      melt.html#banner-text=<text>
+  (macOS `open` drops ?query strings on file:// URLs — only the fragment
+  survives. A ?query is accepted too for http(s) usage.)
+
+  WHERE THE TEXT JS LIVES: the single <script> block at the bottom. It reads
+  location.hash, parses banner-text / banner_text (fallback 'Ready!') and
+  sub-text / sub_text (fallback: current timestamp), then renders into
+  #banner. THAT LOGIC IS THE CONTRACT — keep it verbatim when theming.
+
+  WHAT TO SWAP PER THEME (everything else stays):
+    1. <title>
+    2. The theme scene — this page is now FULLY RENDERED: the entire scene
+       (animated amber backdrop, two parallax light-mote layers, a melting
+       brass clock draped over a terracotta ledge, live caramel drips,
+       heat-haze wobble and a warm shimmer) is dynamic CSS/SVG rendering.
+       There is NO art file, no <img> and no url() anywhere — the theme swap
+       is pure CSS + inline SVG.
+    3. The CSS motion layer (backdrop drift, mote drift, drip swell/fall,
+       halo breathing, haze wobble, shimmer) — pure CSS only, no JS-driven
+       animation, no external requests.
+    4. #banner text-shadow / background tints to match the scene palette.
+
+  REDUCED MOTION: prefers-reduced-motion: reduce stops every animation but
+  the scene still RENDERS as a fully visible static composition (the clock
+  and ledge fully drawn, drips frozen swollen at their base positions,
+  motes scattered via their base transform) — never a blank page.
+
+  Self-contained single file. Zero external requests.
+  ============================================================================
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>🍯 Melt</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#2e130a;
+    font-family:-apple-system,'Segoe UI',sans-serif}
+
+  /* ================= Dynamic backdrop: drifting amber gradient ============ */
+  .sky{position:fixed;inset:-20%;z-index:0;
+    background:
+      radial-gradient(60% 50% at 30% 22%, rgba(255,178,77,.36), transparent 70%),
+      radial-gradient(50% 45% at 74% 60%, rgba(255,120,60,.24), transparent 70%),
+      radial-gradient(48% 42% at 52% 86%, rgba(255,206,130,.22), transparent 70%),
+      linear-gradient(180deg,#20100a 0%,#43230e 45%,#2e130a 100%);
+    animation:drift 26s ease-in-out infinite alternate;will-change:transform}
+  @keyframes drift{
+    from{transform:translate3d(-2%,-1%,0) scale(1.02)}
+    to  {transform:translate3d(2%,1.5%,0)  scale(1.06)}}
+
+  /* --- Light motes: two parallax depth planes of warm drifting sparks ---- */
+  .motes{position:fixed;inset:0;overflow:hidden;pointer-events:none}
+  .l-far {z-index:1}
+  .l-near{z-index:2}
+  .l-near .mote{filter:blur(1.5px)}
+  .mote{position:absolute;left:var(--x,50%);top:calc(100% + var(--s,10px));
+    width:var(--s,10px);height:var(--s,10px);border-radius:50%;
+    background:radial-gradient(circle at 40% 35%,
+      rgba(255,240,208,.95),rgba(255,198,118,.38) 46%,rgba(255,170,80,0) 72%);
+    opacity:var(--o,.6);
+    /* base transform = the static reduced-motion composition (--y0 scatter);
+       the float keyframes fully override it while animating */
+    transform:translate3d(0,calc(-1 * var(--y0,40vh)),0);
+    animation:floatm var(--d,20s) linear infinite;
+    animation-delay:var(--delay,0s);will-change:transform}
+  @keyframes floatm{
+    0%  {opacity:0;transform:translate3d(0,0,0)}
+    10% {opacity:var(--o,.6)}
+    50% {transform:translate3d(var(--sx,10px),-42vh,0) scale(1.08)}
+    88% {opacity:calc(var(--o,.6) * .55)}
+    100%{opacity:0;transform:translate3d(calc(var(--sx,10px) * -1),-84vh,0)}
+  }
+
+  /* ================= Hero: melting clock draped over a ledge ============== */
+  .scene{position:fixed;left:50%;top:54%;transform:translate(-50%,-50%);
+    z-index:3;width:clamp(250px,42vw,410px)}
+  .halo{position:absolute;left:50%;top:38%;width:120%;height:78%;
+    transform:translate(-50%,-50%);border-radius:50%;
+    background:radial-gradient(circle,rgba(255,190,110,.30),rgba(255,160,70,.10) 55%,transparent 75%);
+    animation:halo 7s ease-in-out infinite alternate;will-change:transform,opacity}
+  @keyframes halo{
+    from{opacity:.6;transform:translate(-50%,-50%) scale(1)}
+    to  {opacity:.9;transform:translate(-50%,-50%) scale(1.05)}}
+
+  .clock{position:relative;display:block;width:78%;margin:0 auto;
+    filter:drop-shadow(0 18px 26px rgba(35,12,0,.5))}
+
+  /* terracotta ledge: layered warm-orange slab the clock droops over */
+  .ledge{position:relative;width:112%;margin:-36px 0 0 -6%;height:44px;
+    border-radius:10px 10px 16px 16px;
+    background:linear-gradient(180deg,#e58a4a 0%,#cf6d34 42%,#a94d20 100%);
+    box-shadow:0 10px 22px rgba(40,12,0,.5),
+      inset 0 3px 6px rgba(255,205,150,.45),
+      inset 0 -8px 14px rgba(90,30,5,.45)}
+  .ledge::after{content:"";position:absolute;left:4%;right:4%;bottom:-12px;
+    height:14px;border-radius:0 0 14px 14px;
+    background:linear-gradient(180deg,#8a3c18,#5f260d);
+    box-shadow:0 12px 18px rgba(35,10,0,.45)}
+  .ledge-shade{position:absolute;left:-10%;right:-10%;bottom:-30px;height:22px;
+    border-radius:50%;background:radial-gradient(ellipse,
+      rgba(30,8,0,.5),rgba(30,8,0,0) 70%);filter:blur(4px)}
+
+  /* heat-haze: tiny blur/opacity oscillation hovering over the ledge */
+  .haze{position:absolute;left:-8%;right:-8%;bottom:26px;height:64px;
+    pointer-events:none;opacity:.5;
+    background:radial-gradient(60% 100% at 50% 100%,
+      rgba(255,214,150,.28),rgba(255,190,110,.10) 55%,transparent 80%);
+    filter:blur(3px);
+    animation:haze 6s ease-in-out infinite alternate;will-change:filter,opacity}
+  @keyframes haze{
+    from{opacity:.42;filter:blur(2px);transform:translateY(0)}
+    to  {opacity:.62;filter:blur(5px);transform:translateY(-5px)}}
+
+  /* live caramel drips: swell, stretch, fall, fade from lip and droop */
+  .drip{position:absolute;bottom:-4px;left:var(--x,50%);z-index:4;
+    width:var(--w,12px);height:calc(var(--w,12px) * 2.3);
+    border-radius:48% 52% 55% 45% / 26% 30% 74% 70%;
+    background:linear-gradient(180deg,
+      rgba(255,220,150,.92),rgba(238,158,66,.88) 45%,rgba(186,98,30,.85));
+    box-shadow:inset -2px -3px 4px rgba(120,50,10,.55),
+      inset 2px 2px 3px rgba(255,240,200,.6);
+    filter:blur(.5px);opacity:var(--o,.8);transform-origin:top center;
+    /* base transform = swollen drop hanging at its origin (reduced motion) */
+    transform:translateY(0) scaleY(1);
+    animation:dripfall var(--d,14s) ease-in infinite;
+    animation-delay:var(--delay,0s);will-change:transform,opacity}
+  .drip.hi{bottom:auto;top:66%}
+  @keyframes dripfall{
+    0%  {opacity:0;transform:translateY(0) scaleY(.7)}
+    14% {opacity:var(--o,.8);transform:translateY(5px) scaleY(1)}
+    40% {transform:translateY(30px) scaleY(1.38)}
+    62% {opacity:calc(var(--o,.8) * .85);transform:translateY(96px) scaleY(1.62)}
+    100%{opacity:0;transform:translateY(215px) scaleY(1.15)}
+  }
+
+  /* faint warm shimmer sweeping the whole scene */
+  .shimmer{position:fixed;inset:0;z-index:5;pointer-events:none;opacity:.22;
+    background:linear-gradient(115deg,
+      rgba(255,206,120,0) 42%,rgba(255,206,120,.18) 50%,rgba(255,206,120,0) 58%);
+    mix-blend-mode:screen;
+    animation:shimmer 9s ease-in-out infinite}
+  @keyframes shimmer{
+    0%  {opacity:0}
+    40% {opacity:.4}
+    60% {opacity:.3}
+    100%{opacity:0}
+  }
+
+  /* reduced motion: stop every animation, keep the FULL static composition
+     visible (clock + ledge rendered, drips swollen at their base points,
+     motes scattered at their --y0 heights, backdrop and haze rendered) */
+  @media (prefers-reduced-motion: reduce){
+    .sky,.mote,.halo,.haze,.drip,.shimmer{animation:none !important}
+  }
+
+  /* --- Banner text: ABOVE all decoration (matches bubbles.html) --- */
+  #banner{position:fixed;left:50%;top:38%;transform:translate(-50%,-50%);z-index:10;
+    color:#fff;text-align:center;font-size:clamp(22px,4.5vw,44px);font-weight:700;
+    text-shadow:0 2px 18px rgba(0,0,0,.7),0 0 34px rgba(255,201,138,.55);
+    padding:18px 34px;border-radius:16px;background:rgba(30,14,6,.55);
+    backdrop-filter:blur(6px);max-width:86vw;white-space:pre-wrap}
+  #banner .sub{display:block;margin-top:10px;font-size:clamp(13px,1.8vw,18px);font-weight:400;color:#ffc98a}
+</style>
+</head>
+<body>
+
+<!-- Dynamic backdrop: drifting amber gradient (pure CSS, transform only).
+     Reduced motion keeps it fully rendered. -->
+<div class="sky"></div>
+
+<!-- Two parallax light-mote layers. Per-mote custom props: --x start,
+     --s size, --d duration, --delay negative offset, --sx horizontal drift,
+     --y0 static reduced-motion height, --o peak opacity. No JS, no art. -->
+<div class="motes l-far">
+  <div class="mote" style="--x:8%;  --s:7px;  --d:26s; --delay:-4s;  --sx:7px;  --y0:24vh; --o:.42"></div>
+  <div class="mote" style="--x:18%; --s:9px;  --d:29s; --delay:-16s; --sx:9px;  --y0:62vh; --o:.45"></div>
+  <div class="mote" style="--x:31%; --s:6px;  --d:24s; --delay:-9s;  --sx:6px;  --y0:38vh; --o:.38"></div>
+  <div class="mote" style="--x:55%; --s:8px;  --d:27s; --delay:-21s; --sx:8px;  --y0:72vh; --o:.45"></div>
+  <div class="mote" style="--x:69%; --s:7px;  --d:25s; --delay:-6s;  --sx:7px;  --y0:30vh; --o:.4"></div>
+  <div class="mote" style="--x:83%; --s:9px;  --d:28s; --delay:-18s; --sx:9px;  --y0:56vh; --o:.45"></div>
+  <div class="mote" style="--x:94%; --s:6px;  --d:24s; --delay:-12s; --sx:6px;  --y0:44vh; --o:.38"></div>
+</div>
+
+<div class="motes l-near">
+  <div class="mote" style="--x:12%; --s:14px; --d:19s; --delay:-3s;  --sx:14px; --y0:20vh; --o:.6"></div>
+  <div class="mote" style="--x:26%; --s:18px; --d:22s; --delay:-13s; --sx:17px; --y0:66vh; --o:.65"></div>
+  <div class="mote" style="--x:43%; --s:12px; --d:18s; --delay:-7s;  --sx:12px; --y0:12vh; --o:.55"></div>
+  <div class="mote" style="--x:61%; --s:20px; --d:23s; --delay:-17s; --sx:19px; --y0:76vh; --o:.65"></div>
+  <div class="mote" style="--x:76%; --s:13px; --d:19s; --delay:-10s; --sx:13px; --y0:34vh; --o:.6"></div>
+  <div class="mote" style="--x:90%; --s:16px; --d:21s; --delay:-20s; --sx:16px; --y0:50vh; --o:.6"></div>
+  <div class="mote" style="--x:5%;  --s:12px; --d:18s; --delay:-5s;  --sx:11px; --y0:42vh; --o:.55"></div>
+</div>
+
+<!-- Fully rendered hero: breathing halo, melting brass clock (inline SVG,
+     drape baked into the path), terracotta ledge, heat-haze, caramel drips. -->
+<div class="scene">
+  <div class="halo"></div>
+
+  <svg class="clock" viewBox="0 0 360 300" aria-hidden="true">
+    <defs>
+      <radialGradient id="face" cx="42%" cy="34%" r="78%">
+        <stop offset="0%" stop-color="#fff5de"/>
+        <stop offset="55%" stop-color="#f6dfa9"/>
+        <stop offset="100%" stop-color="#d5a45c"/>
+      </radialGradient>
+      <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0%" stop-color="#eeb558"/>
+        <stop offset="45%" stop-color="#b97e2a"/>
+        <stop offset="100%" stop-color="#7d4c14"/>
+      </linearGradient>
+      <path id="drapeshape" d="M 60,130
+        C 60,66 112,14 175,14
+        C 238,14 290,66 290,130
+        C 290,168 278,196 256,212
+        C 272,236 268,262 240,268
+        C 214,274 196,258 178,262
+        C 140,270 100,252 88,216
+        C 72,188 60,162 60,130 Z"/>
+    </defs>
+    <use href="#drapeshape" fill="url(#rim)"
+      stroke="#6b3c0e" stroke-width="2"/>
+    <use href="#drapeshape" fill="url(#face)"
+      transform="translate(175 141) scale(.87) translate(-175 -141)"/>
+    <ellipse cx="138" cy="78" rx="44" ry="24" fill="rgba(255,255,255,.3)"/>
+    <g font-family="Georgia,serif" font-size="21" font-weight="bold"
+      fill="#7a4a12" text-anchor="middle">
+      <text x="175" y="56">12</text>
+      <text x="242" y="126">3</text>
+      <text x="108" y="126">9</text>
+    </g>
+    <g stroke="#5d3608" stroke-linecap="round">
+      <line x1="175" y1="132" x2="136" y2="107" stroke-width="7"/>
+      <line x1="175" y1="132" x2="229" y2="99"  stroke-width="5"/>
+    </g>
+    <circle cx="175" cy="132" r="7" fill="#5d3608"/>
+  </svg>
+
+  <div class="ledge"></div>
+  <div class="ledge-shade"></div>
+  <div class="haze"></div>
+
+  <!-- Caramel drips from the ledge lip; the .hi pair falls from the
+       clock's sagging drape. Custom props: --x, --w width, --d duration,
+       --delay negative offset, --o peak opacity. -->
+  <div class="drip" style="--x:6%;  --w:10px; --d:13s; --delay:-2s;  --o:.75"></div>
+  <div class="drip" style="--x:17%; --w:14px; --d:16s; --delay:-9s;  --o:.8"></div>
+  <div class="drip" style="--x:28%; --w:8px;  --d:11s; --delay:-14s; --o:.7"></div>
+  <div class="drip" style="--x:42%; --w:16px; --d:18s; --delay:-5s;  --o:.85"></div>
+  <div class="drip" style="--x:58%; --w:12px; --d:14s; --delay:-11s; --o:.75"></div>
+  <div class="drip" style="--x:72%; --w:15px; --d:17s; --delay:-7s;  --o:.8"></div>
+  <div class="drip" style="--x:85%; --w:9px;  --d:12s; --delay:-15s; --o:.7"></div>
+  <div class="drip" style="--x:95%; --w:12px; --d:15s; --delay:-4s;  --o:.75"></div>
+  <div class="drip hi" style="--x:46%; --w:13px; --d:15s; --delay:-8s;  --o:.8"></div>
+  <div class="drip hi" style="--x:63%; --w:10px; --d:13s; --delay:-13s; --o:.75"></div>
+</div>
+
+<div class="shimmer"></div>
+
+<div id="banner"></div>
+
+<script>
+// Params come from the URL fragment (#banner-text=...) because browsers drop
+// ?query strings on file:// URLs. A ?query is accepted too (http(s) usage).
+const raw = location.hash || location.search;
+const p = new URLSearchParams(raw.replace(/^[?#]/, ''));
+const text = p.get('banner-text') || p.get('banner_text') || 'Ready!';
+const sub = p.get('sub-text') || p.get('sub_text') || new Date().toLocaleString();
+document.getElementById('banner').innerHTML =
+  text.replace(/</g,'&lt;') + '<span class="sub">'+sub.replace(/</g,'&lt;')+'</span>';
+</script>
+</body>
+</html>

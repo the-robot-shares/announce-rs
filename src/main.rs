@@ -1,24 +1,52 @@
 use std::env;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ExitCode, Stdio};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 mod backgrounds;
+mod config;
 mod doctor;
 mod mcp;
 
-/// Song library: `--song` resolves names/paths here.
-pub const SONG_LIBRARY: &str = "/Users/keithbrings/Work/Space/Noizu/media/suno-songs";
+/// Pop-open ding WAV, played (afplay, detached) every time a page opens.
+/// Embedded at build time (`assets/ding.wav`) — no sidecar install step.
+const DING_WAV_BYTES: &[u8] = include_bytes!("../assets/ding.wav");
 
 /// Stdin-capable streaming player used for voice PCM. afplay cannot read
 /// stdin, so streaming uses ffplay (raw PCM via pipe) with the buffered
 /// WAV + afplay path kept as fallback. No new crate dependency.
 const STREAM_PLAYER: &str = "ffplay";
 
-/// ffplay args: hide its window/stats, read raw 24 kHz mono 16-bit PCM from stdin.
-fn player_args() -> Vec<String> {
+/// Theme pages embedded at build time (`assets/pages/`), so a fresh clone
+/// works without `~/Downloads/html-message-pages`. Each entry is
+/// (filename, text); files are written byte-identically to a per-process
+/// temp dir on first use. A page found in `~/Downloads/html-message-pages`
+/// still takes precedence, keeping a customized setup in charge.
+const EMBEDDED_PAGES: [(&str, &str); 7] = [
+    ("danger.html", include_str!("../assets/pages/danger.html")),
+    (
+        "celebrate.html",
+        include_str!("../assets/pages/celebrate.html"),
+    ),
+    ("bubbles.html", include_str!("../assets/pages/bubbles.html")),
+    (
+        "hourglass.html",
+        include_str!("../assets/pages/hourglass.html"),
+    ),
+    ("clock.html", include_str!("../assets/pages/clock.html")),
+    (
+        "split-flap.html",
+        include_str!("../assets/pages/split-flap.html"),
+    ),
+    ("melt.html", include_str!("../assets/pages/melt.html")),
+];
+
+/// ffplay args: hide its window/stats, read raw 24 kHz mono 16-bit PCM from
+/// stdin, at the given volume percent (ffplay `-volume`, 0-100).
+fn player_args(volume_pct: u64) -> Vec<String> {
     [
         "-nostats",
         "-loglevel",
@@ -31,6 +59,8 @@ fn player_args() -> Vec<String> {
         &TTS_SAMPLE_RATE.to_string(),
         "-ch_layout",
         "mono",
+        "-volume",
+        &volume_pct.to_string(),
         "-i",
         "pipe:0",
     ]
@@ -39,8 +69,9 @@ fn player_args() -> Vec<String> {
     .collect()
 }
 
-/// Known demo profiles: (canonical name, filename keywords searched in
-/// ~/Downloads/html-message-pages). `celebration` maps to keyword
+/// Known demo profiles: (canonical name, filename keywords searched in the
+/// profile dirs — the `~/Downloads/html-message-pages` override first, the
+/// embedded `assets/pages` copies second). `celebration` maps to keyword
 /// `celebrate` because that is how the backing file is actually named;
 /// every other profile's keyword is its own name (backing file `<name>.html`).
 const KNOWN_PROFILES: [(&str, [&str; 1]); 7] = [
@@ -53,8 +84,219 @@ const KNOWN_PROFILES: [(&str, [&str; 1]); 7] = [
     ("melt", ["melt"]),
 ];
 
-/// Pop-open ding WAV, played (afplay, detached) every time a page opens.
-const DING_WAV: &str = "/Users/keithbrings/Applications/announce/ding.wav";
+/// Resolved voice/audio settings for one announcement: CLI/MCP parameters
+/// layered over the config file (param > env > config > default).
+#[derive(Debug, Clone)]
+pub struct AnnounceOpts {
+    /// Speak at all (CLI `--voice` / MCP `voice`).
+    pub voice: bool,
+    /// Voice id (`--voice-id` / MCP `voice_id` > config `voice` > default).
+    pub voice_id: String,
+    pub model: String,
+    /// Play the pop-open ding (config `ding`).
+    pub ding: bool,
+    pub speech_timeout_secs: u64,
+    pub speech_volume: u64,
+    pub song_volume: u64,
+    pub ding_volume: u64,
+}
+
+impl AnnounceOpts {
+    /// Resolve from `voice` flag + optional voice-id override + config.
+    /// Warns (stderr) ONLY when speech is actually on (`voice == true`) and
+    /// the resolved voice id is not in the documented list — a
+    /// non-speech announcement must stay silent about TTS settings.
+    pub fn resolve(voice: bool, voice_id: Option<&str>, cfg: &config::Config) -> AnnounceOpts {
+        let resolved_voice_id = config::effective_voice_id(voice_id, cfg.voice.as_deref());
+        let model = config::effective_tts_model(
+            None,
+            cfg.model.as_deref(),
+            env::var("DASHSCOPE_TTS_MODEL").ok().as_deref(),
+        );
+        if let Some(warning) = voice_warning(voice, &resolved_voice_id, &model) {
+            eprintln!("{warning}");
+        }
+        AnnounceOpts {
+            voice,
+            voice_id: resolved_voice_id,
+            model,
+            ding: cfg.ding,
+            speech_timeout_secs: cfg.speech_timeout_secs,
+            speech_volume: cfg.speech_volume,
+            song_volume: cfg.song_volume,
+            ding_volume: cfg.ding_volume,
+        }
+    }
+}
+
+/// Pure warning decision so tests stay hermetic: `Some(message)` when a
+/// speech-on announcement uses an undocumented voice id. The message names
+/// the RESOLVED model (env `DASHSCOPE_TTS_MODEL` / config `model` may
+/// differ from the default — the documented voice list is per-model).
+fn voice_warning(voice: bool, voice_id: &str, model: &str) -> Option<String> {
+    if !voice || config::is_known_voice(voice_id) {
+        return None;
+    }
+    Some(format!(
+        "voice: '{}' is not in the documented voice list for {} (documented: {}); using it anyway",
+        voice_id,
+        model,
+        config::KNOWN_VOICES.join(", ")
+    ))
+}
+
+/// Which page an announcement opens: the generated celebration page (with an
+/// optional injected background) or a built-in profile page.
+#[derive(Debug, Clone, Copy)]
+pub enum PageTarget<'a> {
+    Celebrate { background: Option<&'a str> },
+    Profile { name: &'a str },
+}
+
+/// The side effects of one announcement, injected so unit tests can record
+/// the order they happen in without touching the network, the browser, audio
+/// devices, or the filesystem outside the temp dir.
+pub trait Effects {
+    /// Build (but do not open) the page; returns (url to open, url to report).
+    fn page_url(&mut self, target: PageTarget, text: &str) -> Result<(String, String), String>;
+    fn ding(&mut self, volume_pct: u64);
+    fn open_page(&mut self, url: &str) -> Result<(), String>;
+    /// Start the (pre-resolved, pre-validated) song detached.
+    fn start_song(&mut self, path: &Path, volume_pct: u64);
+    /// Fetch the COMPLETE spoken audio to a temp WAV file (network wait, no
+    /// playback, no page side effects).
+    fn prepare_speech(&mut self, text: &str, opts: &AnnounceOpts) -> Result<PathBuf, String>;
+    /// Play a prepared WAV file to completion; deletes the temp file.
+    fn play_prepared(&mut self, path: &Path, volume_pct: u64) -> Result<(), String>;
+    /// Stream speech live (danger path only).
+    fn stream_speech(&mut self, text: &str, opts: &AnnounceOpts) -> Result<(), String>;
+}
+
+/// The real side effects.
+pub struct RealEffects;
+
+impl Effects for RealEffects {
+    fn page_url(&mut self, target: PageTarget, text: &str) -> Result<(String, String), String> {
+        let home = home_dir()?;
+        match target {
+            PageTarget::Celebrate { background } => {
+                let url = text_page_url_in(&home, text, background)?;
+                Ok((url.clone(), url))
+            }
+            PageTarget::Profile { name } => profile_text_page_url_in(&home, name, text),
+        }
+    }
+    fn ding(&mut self, volume_pct: u64) {
+        play_ding(volume_pct);
+    }
+    fn open_page(&mut self, url: &str) -> Result<(), String> {
+        open::that(url).map_err(|e| format!("failed to open browser: {e}"))
+    }
+    fn start_song(&mut self, path: &Path, volume_pct: u64) {
+        play_song_background(path, volume_pct);
+    }
+    fn prepare_speech(&mut self, text: &str, opts: &AnnounceOpts) -> Result<PathBuf, String> {
+        prepare_speech_wav(text, opts)
+    }
+    fn play_prepared(&mut self, path: &Path, volume_pct: u64) -> Result<(), String> {
+        play_prepared_wav(path, volume_pct)
+    }
+    fn stream_speech(&mut self, text: &str, opts: &AnnounceOpts) -> Result<(), String> {
+        stream_speech(text, opts)
+    }
+}
+
+/// Audio-first announcement orchestration, shared by the CLI and MCP paths.
+///
+/// With speech on and a non-danger target: prepare the COMPLETE speech audio
+/// and resolve the song FIRST (song validated by the caller before any side
+/// effect), then ding + open the page + start the song + play the speech.
+/// The page opens as soon as the audio is ready — or has failed: a speech
+/// failure is returned as the error AFTER the page opened (and the temp WAV
+/// cleaned up), so the announcement is never lost to a TTS outage.
+///
+/// `danger` opens AT ONCE and streams speech after it (recorded decision:
+/// "Danger opens at once"); an invalid song still fails before any side
+/// effect there.
+pub fn run_announcement(
+    e: &mut dyn Effects,
+    text: &str,
+    target: PageTarget,
+    song: Option<&Path>,
+    opts: &AnnounceOpts,
+) -> Result<String, String> {
+    let danger =
+        matches!(target, PageTarget::Profile { name } if name.eq_ignore_ascii_case("danger"));
+
+    if danger {
+        let (open_url, report) = e.page_url(target, text)?;
+        if opts.ding {
+            e.ding(opts.ding_volume);
+        }
+        e.open_page(&open_url)?;
+        if let Some(s) = song {
+            e.start_song(s, opts.song_volume);
+        }
+        if opts.voice {
+            e.stream_speech(text, opts)?;
+        }
+        return Ok(report);
+    }
+
+    // Prepare speech first: this is the network wait that would otherwise
+    // leave the user staring at nothing.
+    let prepared = if opts.voice {
+        Some(e.prepare_speech(text, opts))
+    } else {
+        None
+    };
+    let speech_error = match &prepared {
+        Some(Err(msg)) => Some(msg.clone()),
+        _ => None,
+    };
+
+    // If staging or opening the page fails after speech was prepared, the
+    // temp WAV must not leak: discard it before propagating the error.
+    let (open_url, report) = match e.page_url(target, text) {
+        Ok(ok) => ok,
+        Err(msg) => {
+            discard_prepared(&prepared);
+            return Err(msg);
+        }
+    };
+    if opts.ding {
+        e.ding(opts.ding_volume);
+    }
+    if let Err(msg) = e.open_page(&open_url) {
+        discard_prepared(&prepared);
+        return Err(msg);
+    }
+    if let Some(s) = song {
+        e.start_song(s, opts.song_volume);
+    }
+    if let Some(p) = prepared {
+        match p {
+            Ok(path) => {
+                let played = e.play_prepared(&path, opts.speech_volume);
+                let _ = fs::remove_file(&path); // temp WAV cleaned up after playback
+                played?;
+            }
+            Err(_) => { /* returned below, after the page has opened */ }
+        }
+    }
+    if let Some(msg) = speech_error {
+        return Err(msg);
+    }
+    Ok(report)
+}
+
+/// Best-effort removal of a prepared-but-never-played temp WAV so that a
+/// failed announcement (page staging or browser open) does not leak files.
+fn discard_prepared(prepared: &Option<Result<PathBuf, String>>) {
+    if let Some(Ok(path)) = prepared {
+        let _ = fs::remove_file(path);
+    }
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -72,8 +314,25 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    // `config` runs BEFORE loading: its whole job is to diagnose and repair
+    // a broken config, so a malformed file must not lock the user out.
+    // `config path` works with no usable config at all.
+    if args.first().map(String::as_str) == Some("config") {
+        return run_config(&args);
+    }
+
+    // Config file: a malformed or out-of-range value fails here, BEFORE any
+    // side effect, with an error naming the file and the offending key.
+    let cfg = match config::Config::load() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("announce: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     if args.first().map(String::as_str) == Some("profile") {
-        return match run_profile(&args) {
+        return match run_profile(&args, &cfg) {
             Ok(url) => {
                 println!("{url}");
                 ExitCode::SUCCESS
@@ -85,7 +344,7 @@ fn main() -> ExitCode {
         };
     }
 
-    let (text, voice, song, background, rest) = match parse_flags(&args) {
+    let (text, voice, voice_id, song, background, rest) = match parse_flags(&args) {
         Ok(parsed) => parsed,
         Err(e) => {
             eprintln!("announce: {e}");
@@ -93,21 +352,30 @@ fn main() -> ExitCode {
         }
     };
 
-    // Resolve + start the song BEFORE opening any page: unknown or ambiguous
-    // names must exit 1 without side effects.
-    if let Some(s) = &song {
-        match resolve_song(s) {
-            Ok(path) => play_song_background(&path),
+    // Song: CLI flag wins, else the config song — the config song applies
+    // only to announcements with text (never stop/doctor/config or text-less
+    // page opens). Resolved + validated BEFORE any side effect.
+    let song_spec = song.or_else(|| {
+        if text.is_some() {
+            cfg.song.clone()
+        } else {
+            None
+        }
+    });
+    let song_path = match song_spec.as_deref() {
+        Some(spec) => match song_library_dir(&cfg).and_then(|lib| resolve_song(spec, &lib)) {
+            Ok(p) => Some(p),
             Err(e) => {
                 eprintln!("announce: {e}");
                 return ExitCode::FAILURE;
             }
-        }
-    }
+        },
+        None => None,
+    };
 
     // Same no-side-effects rule for --background: resolve (and fail on an
     // unknown name) before any page is written or opened.
-    let background_css = match &background {
+    let background_css = match background.as_deref() {
         Some(spec) => match backgrounds::resolve(spec) {
             Ok(css) => Some(css),
             Err(e) => {
@@ -118,13 +386,16 @@ fn main() -> ExitCode {
         None => None,
     };
 
+    let opts = AnnounceOpts::resolve(voice, voice_id.as_deref(), &cfg);
+
     if let Some(text) = text {
-        return run_text(&text, voice, background_css);
+        return run_text(&text, song_path.as_deref(), background_css, &opts);
     }
     if voice {
         eprintln!("announce: --voice requires --text \"<message>\"");
         return ExitCode::FAILURE;
-    }    let url = match rest.first() {
+    }
+    let url = match rest.first() {
         Some(url) => url.clone(),
         None => match celebrate_url() {
             Ok(url) => url,
@@ -135,7 +406,12 @@ fn main() -> ExitCode {
         },
     };
 
-    play_ding();
+    if let Some(p) = &song_path {
+        play_song_background(p, opts.song_volume);
+    }
+    if opts.ding {
+        play_ding(opts.ding_volume);
+    }
     match open::that(&url) {
         Ok(()) => {
             println!("{url}");
@@ -148,9 +424,69 @@ fn main() -> ExitCode {
     }
 }
 
+/// The user's home directory ($HOME); nothing profile- or song-related can
+/// resolve without it.
+fn home_dir() -> Result<PathBuf, String> {
+    env::var("HOME")
+        .map(PathBuf::from)
+        .map_err(|_| "HOME not set; cannot locate profile pages".to_string())
+}
+
+/// Extract the embedded theme pages to a per-process temp dir once and
+/// return the dir. Files are written byte-identically from `EMBEDDED_PAGES`.
+fn embedded_pages_dir() -> Result<PathBuf, String> {
+    static DIR: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        sweep_stale_page_dirs(&env::temp_dir());
+        let dir = env::temp_dir().join(format!("announce-pages-{}", std::process::id()));
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("cannot create page dir {}: {e}", dir.display()))?;
+        for (fname, html) in &EMBEDDED_PAGES {
+            let path = dir.join(fname);
+            fs::write(&path, html)
+                .map_err(|e| format!("cannot write page {}: {e}", path.display()))?;
+        }
+        Ok(dir)
+    })
+    .clone()
+}
+
+/// Announce crashes used to leave `announce-pages-<pid>` dirs in temp
+/// forever. Best-effort sweep: remove ours-named dirs whose mtime is older
+/// than an hour. A fresh dir is NEVER touched — a page the browser may
+/// still be loading is at most minutes old, so age is a safe liveness
+/// signal. All errors are ignored (this is janitorial, never announce-
+/// blocking).
+fn sweep_stale_page_dirs(temp: &Path) {
+    const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(3600);
+    let Ok(entries) = fs::read_dir(temp) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("announce-pages-") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let Ok(modified) = meta.modified() else { continue };
+        if now
+            .duration_since(modified)
+            .map(|age| age >= STALE_AFTER)
+            .unwrap_or(false)
+        {
+            if meta.is_dir() {
+                let _ = fs::remove_dir_all(entry.path());
+            } else {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 /// `announce profile [<name> [<version>]]` — resolve a profile and open its
 /// HTML file in the default browser as a file:// URL.
-fn run_profile(args: &[String]) -> Result<String, String> {
+fn run_profile(args: &[String], cfg: &config::Config) -> Result<String, String> {
     if args.len() > 3 {
         return Err("usage: announce profile [<name> [<version>]]".into());
     }
@@ -161,7 +497,9 @@ fn run_profile(args: &[String]) -> Result<String, String> {
     let version = args.get(2).map(String::as_str);
     let path = get_profile(&name, version)?;
     let url = file_url(&path);
-    play_ding();
+    if cfg.ding {
+        play_ding(cfg.ding_volume);
+    }
     open::that(&url).map_err(|e| format!("failed to open browser: {e}"))?;
     Ok(url)
 }
@@ -170,21 +508,27 @@ fn run_profile(args: &[String]) -> Result<String, String> {
 ///
 /// The profile pages read `banner-text` from the URL fragment. macOS `open`
 /// drops fragments on file URLs, so a temp redirect page carries the fragment
-/// (same approach as `celebrate-ping`). Returns the profile URL with its
-/// fragment, which is what the browser ends up showing.
-fn announce_profile_text(name: &str, text: &str) -> Result<String, String> {
-    let path = get_profile(name, None)?;
+/// (same approach as `celebrate-ping`). Returns (url to open = the redirect
+/// page, url to report = the profile URL with its fragment, which is what
+/// the browser ends up showing).
+fn profile_text_page_url_in(
+    home: &Path,
+    name: &str,
+    text: &str,
+) -> Result<(String, String), String> {
+    let path = get_profile_in(home, name, None)?;
     let target = format!("{}#banner-text={}", file_url(&path), percent_encode(text));
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let page = env::temp_dir().join(format!("announce-profile-{}-{nanos}.html", std::process::id()));
+    let page = env::temp_dir().join(format!(
+        "announce-profile-{}-{nanos}.html",
+        std::process::id()
+    ));
     fs::write(&page, redirect_page(&target))
         .map_err(|e| format!("cannot write temp page {}: {e}", page.display()))?;
-    play_ding();
-    open::that(file_url(&page)).map_err(|e| format!("failed to open browser: {e}"))?;
-    Ok(target)
+    Ok((file_url(&page), target))
 }
 
 /// Percent-encode everything outside the URL unreserved set, so the text can
@@ -193,7 +537,9 @@ fn percent_encode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
             _ => out.push_str(&format!("%{b:02X}")),
         }
     }
@@ -204,7 +550,10 @@ fn percent_encode(s: &str) -> String {
 fn redirect_page(target: &str) -> String {
     // Escape for a JS string literal inside <script>: backslash, quote, and `<`
     // (so nothing can close the script element).
-    let js = target.replace('\\', "\\\\").replace('"', "\\\"").replace('<', "\\u003c");
+    let js = target
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('<', "\\u003c");
     format!(
         "<!doctype html><meta charset=\"utf-8\"><title>announce</title>\
          <meta http-equiv=\"refresh\" content=\"0; url={}\"><script>location.replace(\"{js}\");</script>",
@@ -212,15 +561,29 @@ fn redirect_page(target: &str) -> String {
     )
 }
 
-/// Resolve a profile to its HTML file in ~/Downloads/html-message-pages.
+/// Resolve a profile to its HTML file: a match in
+/// `~/Downloads/html-message-pages` wins; otherwise the embedded
+/// `assets/pages` copy is used (extracted to a temp dir), so a fresh clone
+/// without that folder still resolves every profile.
 fn get_profile(name: &str, version: Option<&str>) -> Result<PathBuf, String> {
-    let dir = profile_dir()?;
-    resolve_profile(&dir, name, version)
+    get_profile_in(&home_dir()?, name, version)
 }
 
-fn profile_dir() -> Result<PathBuf, String> {
-    let home = env::var("HOME").map_err(|_| "HOME not set; cannot locate profiles".to_string())?;
-    Ok(Path::new(&home).join("Downloads").join("html-message-pages"))
+fn get_profile_in(home: &Path, name: &str, version: Option<&str>) -> Result<PathBuf, String> {
+    let embedded = embedded_pages_dir()?;
+    let mut last_err: Option<String> = None;
+    for dir in [profile_dir(home), embedded] {
+        match resolve_profile(&dir, name, version) {
+            Ok(p) => return Ok(p),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| format!("no profile page found for '{name}'")))
+}
+
+/// The user's Downloads override dir for profile pages.
+fn profile_dir(home: &Path) -> PathBuf {
+    home.join("Downloads").join("html-message-pages")
 }
 
 /// Resolve a profile name to an HTML file under `dir`.
@@ -242,10 +605,10 @@ fn profile_dir() -> Result<PathBuf, String> {
 /// version may be written `2` or `v2`, case-insensitive.
 fn resolve_profile(dir: &Path, name: &str, version: Option<&str>) -> Result<PathBuf, String> {
     let mut paths = matches_for(dir, &[name])?;
-    if paths.is_empty() {
-        if let Some((_, keywords)) = known_profile(name) {
-            paths = matches_for(dir, keywords)?;
-        }
+    if paths.is_empty()
+        && let Some((_, keywords)) = known_profile(name)
+    {
+        paths = matches_for(dir, keywords)?;
     }
     if paths.is_empty() {
         return Err(unknown_profile_error(dir, name));
@@ -272,7 +635,10 @@ fn resolve_profile(dir: &Path, name: &str, version: Option<&str>) -> Result<Path
                 .map(|(_, p)| p.clone())
                 .ok_or_else(|| {
                     let list: Vec<String> = labels.iter().map(|l| l.to_string()).collect();
-                    format!("profile '{name}' has no version {want}; versions found: {}", list.join(", "))
+                    format!(
+                        "profile '{name}' has no version {want}; versions found: {}",
+                        list.join(", ")
+                    )
                 })
         }
     }
@@ -281,7 +647,8 @@ fn resolve_profile(dir: &Path, name: &str, version: Option<&str>) -> Result<Path
 /// All `.html` files in `dir` whose filename contains any of `needles`
 /// case-insensitively, sorted stably by path.
 fn matches_for(dir: &Path, needles: &[&str]) -> Result<Vec<PathBuf>, String> {
-    let rd = fs::read_dir(dir).map_err(|e| format!("cannot read profile dir {}: {e}", dir.display()))?;
+    let rd =
+        fs::read_dir(dir).map_err(|e| format!("cannot read profile dir {}: {e}", dir.display()))?;
     let lowered: Vec<String> = needles.iter().map(|n| n.to_lowercase()).collect();
     let mut paths: Vec<PathBuf> = rd
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -338,7 +705,10 @@ fn stem_version_number(path: &Path) -> Option<u32> {
 
 fn parse_version(v: &str) -> Option<u32> {
     let t = v.trim();
-    let t = t.strip_prefix('v').or_else(|| t.strip_prefix('V')).unwrap_or(t);
+    let t = t
+        .strip_prefix('v')
+        .or_else(|| t.strip_prefix('V'))
+        .unwrap_or(t);
     t.parse().ok()
 }
 
@@ -364,7 +734,10 @@ fn unknown_profile_error(dir: &Path, name: &str) -> String {
             known.push(format!("{canonical} [{}]", list.join(", ")));
         }
     }
-    format!("unknown profile '{name}'; known profiles: {}", known.join(", "))
+    format!(
+        "unknown profile '{name}'; known profiles: {}",
+        known.join(", ")
+    )
 }
 
 /// When no profile is named: alternate between the known profiles on each run,
@@ -385,10 +758,20 @@ fn state_file() -> PathBuf {
     env::temp_dir().join("announce-last-profile")
 }
 
-/// `announce --song <name-or-path>` — resolve a song in the library
-/// (`SONG_LIBRARY`) and start playing it with afplay in the background.
-fn resolve_song(name_or_path: &str) -> Result<PathBuf, String> {
-    resolve_song_in(Path::new(SONG_LIBRARY), name_or_path)
+/// `announce --song <name-or-path>` — resolve a song in the configured song
+/// library (config `song_library`, default `~/Music/announce-songs`) and
+/// start playing it with afplay in the background.
+fn resolve_song(spec: &str, lib: &Path) -> Result<PathBuf, String> {
+    resolve_song_in(lib, spec)
+}
+
+/// The configured song library dir (config `song_library`, `~` expanded,
+/// default `~/Music/announce-songs`). Needs $HOME.
+fn song_library_dir(cfg: &config::Config) -> Result<PathBuf, String> {
+    Ok(config::effective_song_library(
+        cfg.song_library.as_deref(),
+        &home_dir()?,
+    ))
 }
 
 /// Resolve `name_or_path` against song library `dir`.
@@ -401,13 +784,15 @@ fn resolve_song(name_or_path: &str) -> Result<PathBuf, String> {
 fn resolve_song_in(dir: &Path, name_or_path: &str) -> Result<PathBuf, String> {
     let candidate = Path::new(name_or_path);
     if candidate.is_absolute() {
-        let dir_can = dir
-            .canonicalize()
-            .map_err(|e| format!("song library {} not accessible: {e}", dir.display()))?;
         let file_can = candidate
             .canonicalize()
             .map_err(|_| format!("song not found: {name_or_path}"))?;
-        if !file_can.starts_with(&dir_can) {
+        // Containment is enforced only when the library dir itself resolves;
+        // with no library configured/present, an explicit existing .mp3 path
+        // still works.
+        if let Ok(dir_can) = dir.canonicalize()
+            && !file_can.starts_with(&dir_can)
+        {
             return Err(format!("song path must live under {}", dir.display()));
         }
         if !file_can.is_file() || !is_mp3(&file_can) {
@@ -416,8 +801,8 @@ fn resolve_song_in(dir: &Path, name_or_path: &str) -> Result<PathBuf, String> {
         return Ok(file_can);
     }
 
-    let rd =
-        fs::read_dir(dir).map_err(|e| format!("cannot read song library {}: {e}", dir.display()))?;
+    let rd = fs::read_dir(dir)
+        .map_err(|e| format!("cannot read song library {}: {e}", dir.display()))?;
     let needle = name_or_path.to_lowercase();
     let mut exact: Option<PathBuf> = None;
     let mut partial: Vec<PathBuf> = Vec::new();
@@ -474,8 +859,10 @@ fn is_mp3(p: &Path) -> bool {
 /// announce process (demo music keeps playing after the CLI returns). The
 /// child's PID is recorded in the playback registry so `announce stop` can
 /// end it later.
-fn play_song_background(path: &Path) {
+fn play_song_background(path: &Path, volume_pct: u64) {
     match std::process::Command::new("afplay")
+        .arg("-v")
+        .arg(volume_scale(volume_pct))
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -484,19 +871,33 @@ fn play_song_background(path: &Path) {
     {
         Ok(child) => {
             record_pid(&pid_file(), child.id(), "afplay");
-            eprintln!("song: playing {} (afplay pid {})", path.display(), child.id());
+            eprintln!(
+                "song: playing {} (afplay pid {})",
+                path.display(),
+                child.id()
+            );
         }
         Err(e) => eprintln!("song: failed to start afplay: {e}"),
     }
 }
 
-/// Best-effort pop-open ding: play `DING_WAV` with afplay, detached, and
-/// record its PID in the playback registry exactly like the song/TTS players
-/// so `announce stop` can end it. NEVER fails the announce — spawn or
-/// registry errors are logged to stderr only.
-fn play_ding() {
+/// Best-effort pop-open ding: stage the embedded `ding.wav` in temp and
+/// play it with afplay, detached, recording its PID in the playback
+/// registry exactly like the song/TTS players so `announce stop` can end it.
+/// NEVER fails the announce — write, spawn or registry errors are logged to
+/// stderr only.
+fn play_ding(volume_pct: u64) {
+    let path = match prepare_ding() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("ding: {e} (ignored)");
+            return;
+        }
+    };
     let child = std::process::Command::new("afplay")
-        .arg(DING_WAV)
+        .arg("-v")
+        .arg(volume_scale(volume_pct))
+        .arg(&path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -504,10 +905,33 @@ fn play_ding() {
     match child {
         Ok(c) => {
             record_pid(&pid_file(), c.id(), "afplay");
-            eprintln!("ding: playing {} (afplay pid {})", DING_WAV, c.id());
+            eprintln!("ding: playing {} (afplay pid {})", path.display(), c.id());
         }
         Err(e) => eprintln!("ding: failed to start afplay (ignored): {e}"),
     }
+}
+
+/// Stage `ding.wav` for playback. Concurrent announcements must never see a
+/// half-written file and temp must not fill with stale copies, so: write to
+/// a process-unique temp name, then atomically rename onto ONE stable
+/// content path. The rename never disturbs an already-open reader (rename
+/// swaps the directory entry, not the open inode), and no files accumulate.
+fn prepare_ding() -> Result<PathBuf, String> {
+    let dir = env::temp_dir();
+    let staged = dir.join(format!("announce-ding-{}.wav.tmp", std::process::id()));
+    let content = dir.join("announce-ding.wav");
+    fs::write(&staged, DING_WAV_BYTES)
+        .map_err(|e| format!("cannot write {}: {e}", staged.display()))?;
+    fs::rename(&staged, &content).map_err(|e| {
+        let _ = fs::remove_file(&staged);
+        format!("cannot stage {}: {e}", content.display())
+    })?;
+    Ok(content)
+}
+
+/// Config volume percent (0-100) → afplay `-v` scale value.
+fn volume_scale(pct: u64) -> String {
+    format!("{:.2}", pct as f64 / 100.0)
 }
 
 // --- Playback PID registry (`announce stop`) -------------------------------
@@ -543,10 +967,10 @@ fn parse_pid_lines(text: &str) -> Vec<(u32, String)> {
     let mut out = Vec::new();
     for line in text.lines() {
         let mut parts = line.split_whitespace();
-        if let (Some(p), Some(c)) = (parts.next(), parts.next()) {
-            if let Ok(pid) = p.parse::<u32>() {
-                out.push((pid, c.to_string()));
-            }
+        if let (Some(p), Some(c)) = (parts.next(), parts.next())
+            && let Ok(pid) = p.parse::<u32>()
+        {
+            out.push((pid, c.to_string()));
         }
     }
     out
@@ -584,11 +1008,7 @@ fn ps_comm(pid: u32) -> Option<String> {
         .output()
         .ok()?;
     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
+    if s.is_empty() { None } else { Some(s) }
 }
 
 /// Parent PID of this process (via `ps -o ppid=`), None when unavailable.
@@ -640,26 +1060,21 @@ pub fn stop_playback() -> String {
     }
 }
 
-/// Open a text announcement page in the browser (fresh tab) and, with
-/// `voice`, also speak it via DashScope omni TTS. `background` (already
-/// resolved to its CSS) injects an animated background layer. Returns the
-/// page's file:// URL. Shared by `announce --text` and the MCP `announce`
-/// tool.
-fn announce_text(text: &str, voice: bool, background: Option<&str>) -> Result<String, String> {
-    let url = text_page_url(text, background)?;
-    play_ding();
-    open::that(&url).map_err(|e| format!("failed to open browser: {e}"))?;
-    if voice {
-        speak(text)?;
-    }
-    Ok(url)
-}
-
-/// `announce --text "<message>" [--voice] [--background <name|1-10>]` — open
-/// the announcement page and print its URL; with `--voice`, also speak the
-/// message.
-fn run_text(text: &str, voice: bool, background: Option<&str>) -> ExitCode {
-    match announce_text(text, voice, background) {
+/// `announce --text "<message>" [...]` — run the audio-first announcement
+/// against the generated celebration page and print the page's URL.
+fn run_text(
+    text: &str,
+    song: Option<&Path>,
+    background: Option<&str>,
+    opts: &AnnounceOpts,
+) -> ExitCode {
+    match run_announcement(
+        &mut RealEffects,
+        text,
+        PageTarget::Celebrate { background },
+        song,
+        opts,
+    ) {
         Ok(url) => {
             println!("{url}");
             ExitCode::SUCCESS
@@ -671,24 +1086,25 @@ fn run_text(text: &str, voice: bool, background: Option<&str>) -> ExitCode {
     }
 }
 
-/// Parse `--text <msg>` / `--text=<msg>`, `--voice`, `--song <name>` /
-/// `--song=<name>`, and `--background <name|1-10>` / `--background=<name>`
-/// out of the args, returning them plus any leftover positionals (URL path
-/// etc.).
-fn parse_flags(
-    args: &[String],
-) -> Result<
-    (
-        Option<String>,
-        bool,
-        Option<String>,
-        Option<String>,
-        Vec<String>,
-    ),
-    String,
-> {
+/// Parse `--text <msg>` / `--text=<msg>`, `--voice`, `--voice-id <id>` /
+/// `--voice-id=<id>`, `--song <name>` / `--song=<name>`, and
+/// `--background <name|1-10>` / `--background=<name>` out of the args,
+/// returning them plus any leftover positionals (URL path etc.).
+/// `--voice-id` selects the TTS voice but does NOT itself turn speech on.
+/// Positional/flag parse result: (text, voice, voice_id, song, background, rest).
+type ParsedFlags = (
+    Option<String>,
+    bool,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Vec<String>,
+);
+
+fn parse_flags(args: &[String]) -> Result<ParsedFlags, String> {
     let mut text = None;
     let mut voice = false;
+    let mut voice_id = None;
     let mut song = None;
     let mut background = None;
     let mut rest = Vec::new();
@@ -697,6 +1113,24 @@ fn parse_flags(
         match args[i].as_str() {
             "--voice" => {
                 voice = true;
+                i += 1;
+            }
+            "--voice-id" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => {
+                        voice_id = Some(v.clone());
+                        i += 1;
+                    }
+                    None => {
+                        return Err(
+                            "usage: announce --voice-id <id> --voice --text \"<message>\"".into(),
+                        );
+                    }
+                }
+            }
+            _ if args[i].starts_with("--voice-id=") => {
+                voice_id = Some(args[i]["--voice-id=".len()..].to_string());
                 i += 1;
             }
             "--text" => {
@@ -721,8 +1155,9 @@ fn parse_flags(
                         i += 1;
                     }
                     None => {
-                        return Err("usage: announce --song <name-or-path> [--text \"<message>\"]"
-                            .into())
+                        return Err(
+                            "usage: announce --song <name-or-path> [--text \"<message>\"]".into(),
+                        );
                     }
                 }
             }
@@ -739,8 +1174,8 @@ fn parse_flags(
                     }
                     None => {
                         return Err(
-                            "usage: announce --background <name|1-10> --text \"<message>\"".into()
-                        )
+                            "usage: announce --background <name|1-10> --text \"<message>\"".into(),
+                        );
                     }
                 }
             }
@@ -754,13 +1189,15 @@ fn parse_flags(
             }
         }
     }
-    Ok((text, voice, song, background, rest))
+    Ok((text, voice, voice_id, song, background, rest))
 }
 
 /// Temp copy of the celebration page with `text` (and optionally the CSS of
-/// an animated `background`) injected; returns its file:// URL.
-fn text_page_url(text: &str, background: Option<&str>) -> Result<String, String> {
-    let src = celebrate_path()?;
+/// an animated `background`) injected; returns its file:// URL. The base
+/// page is `celebrate.html` from `home`'s Downloads override dir when
+/// present, else the embedded copy.
+fn text_page_url_in(home: &Path, text: &str, background: Option<&str>) -> Result<String, String> {
+    let src = celebrate_path_in(home)?;
     let html = fs::read_to_string(&src)
         .map_err(|e| format!("cannot read celebrate page {}: {e}", src.display()))?;
     let patched = inject_text(&html, text);
@@ -773,7 +1210,8 @@ fn text_page_url(text: &str, background: Option<&str>) -> Result<String, String>
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let path = env::temp_dir().join(format!("announce-text-{}-{nanos}.html", std::process::id()));
-    fs::write(&path, patched).map_err(|e| format!("cannot write temp page {}: {e}", path.display()))?;
+    fs::write(&path, patched)
+        .map_err(|e| format!("cannot write temp page {}: {e}", path.display()))?;
     Ok(file_url(&path))
 }
 
@@ -824,12 +1262,9 @@ fn rfind_ignore_case(hay: &str, needle: &str) -> Option<usize> {
         .find(|&i| hb[i..i + nb.len()].eq_ignore_ascii_case(nb))
 }
 
-/// Speak `text` via DashScope omni TTS: stream chat completions, decode the
-/// base64 PCM (24 kHz mono 16-bit) chunks and feed them to a stdin-capable
-/// player (ffplay) as they arrive, so playback starts on the first chunk.
-/// If the streaming player cannot start, falls back to buffering the whole
-/// stream into a WAV and playing it with afplay.
-fn speak(text: &str) -> Result<(), String> {
+/// POST the TTS chat-completions request and return the SSE response body
+/// as a reader. The request timeout comes from `opts.speech_timeout_secs`.
+fn tts_post(text: &str, opts: &AnnounceOpts) -> Result<Box<dyn Read>, String> {
     let key = api_key().ok_or_else(|| {
         "voice requires an API key: set QWEN_API_KEY (or DASHSCOPE_API_KEY)".to_string()
     })?;
@@ -838,11 +1273,13 @@ fn speak(text: &str) -> Result<(), String> {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "https://dashscope-intl.aliyuncs.com".to_string());
     let url = format!("{base}/compatible-mode/v1/chat/completions");
-    let body = tts_request_body(text);
+    let body = tts_request_body(text, &opts.voice_id, &opts.model);
     let started = Instant::now();
 
     let agent = ureq::AgentBuilder::new()
-        .timeout(std::time::Duration::from_secs(120))
+        .timeout(std::time::Duration::from_secs(
+            opts.speech_timeout_secs.max(1),
+        ))
         .build();
     let resp = agent
         .post(&url)
@@ -851,25 +1288,106 @@ fn speak(text: &str) -> Result<(), String> {
         .set("Accept", "text/event-stream")
         .send_string(&body);
 
-    let resp = match resp {
-        Ok(r) => r,
-        Err(ureq::Error::Status(code, _)) => return Err(format!("voice: HTTP {code}")),
-        Err(e) => return Err(format!("voice: request failed: {e}")),
-    };
-    let status = resp.status();
+    match resp {
+        Ok(r) => {
+            let status = r.status();
+            eprintln!(
+                "voice: HTTP {status}, response headers after {} ms",
+                started.elapsed().as_millis()
+            );
+            Ok(Box::new(r.into_reader()))
+        }
+        Err(ureq::Error::Status(code, _)) => Err(format!("voice: HTTP {code}")),
+        Err(e) => Err(format!("voice: request failed: {e}")),
+    }
+}
+
+/// Fetch the COMPLETE spoken audio for `text` into a temp WAV file (no
+/// playback, no page side effects). This is the pre-open wait of the
+/// audio-first flow.
+fn prepare_speech_wav(text: &str, opts: &AnnounceOpts) -> Result<PathBuf, String> {
+    let reader = tts_post(text, opts)?;
+    let started = Instant::now();
+    let mut pcm = Vec::new();
+    let mut br = BufReader::new(reader);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match br.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                if let Some(payload) = line.trim().strip_prefix("data: ")
+                    && payload != "[DONE]"
+                    && let Some(chunk) = audio_from_line(payload)
+                {
+                    pcm.extend_from_slice(&chunk);
+                }
+            }
+            Err(e) => return Err(format!("voice: stream read failed: {e}")),
+        }
+    }
+    if pcm.is_empty() {
+        return Err("voice: no audio data in response".into());
+    }
+    let wav = wav_wrap(&pcm);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = env::temp_dir().join(format!("announce-voice-{nanos}.wav"));
+    fs::write(&path, &wav).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     eprintln!(
-        "voice: HTTP {status}, response headers after {} ms",
+        "voice: prepared {} pcm bytes -> {} in {} ms",
+        pcm.len(),
+        path.display(),
         started.elapsed().as_millis()
     );
-    play_stream(resp.into_reader(), started)
+    Ok(path)
+}
+
+/// Play a prepared WAV to completion with afplay (volume from config),
+/// registered in the PID registry like every other player. The caller
+/// deletes the temp file afterwards.
+fn play_prepared_wav(path: &Path, volume_pct: u64) -> Result<(), String> {
+    let mut child = match std::process::Command::new("afplay")
+        .arg("-v")
+        .arg(volume_scale(volume_pct))
+        .arg(path)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return Err(format!("failed to run afplay: {e}")),
+    };
+    record_pid(&pid_file(), child.id(), "afplay");
+    let out = match child.wait() {
+        Ok(s) => s,
+        Err(e) => {
+            remove_pid(&pid_file(), child.id());
+            return Err(format!("failed to run afplay: {e}"));
+        }
+    };
+    remove_pid(&pid_file(), child.id());
+    if !out.success() {
+        return Err(format!("afplay exited with {out}"));
+    }
+    Ok(())
+}
+
+/// Stream `text` live via DashScope omni TTS (danger path): speak as chunks
+/// arrive. Falls back to the buffered WAV + afplay path inside `play_stream`
+/// when the streaming player cannot start.
+fn stream_speech(text: &str, opts: &AnnounceOpts) -> Result<(), String> {
+    let started = Instant::now();
+    let reader = tts_post(text, opts)?;
+    play_stream(reader, started, opts.speech_volume)
 }
 
 /// Read the SSE stream line by line, decode audio chunks and pipe them to
 /// `STREAM_PLAYER` via stdin. Falls back to the buffered WAV + afplay path
 /// when the player cannot start (spawn failure or death before any audio).
-fn play_stream(reader: impl Read, started: Instant) -> Result<(), String> {
+fn play_stream(reader: impl Read, started: Instant, volume_pct: u64) -> Result<(), String> {
     let child: Option<Child> = match std::process::Command::new(STREAM_PLAYER)
-        .args(player_args())
+        .args(player_args(volume_pct))
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -991,24 +1509,30 @@ fn play_stream(reader: impl Read, started: Instant) -> Result<(), String> {
 /// API key from QWEN_API_KEY, falling back to DASHSCOPE_API_KEY. Never printed.
 fn api_key() -> Option<String> {
     for var in ["QWEN_API_KEY", "DASHSCOPE_API_KEY"] {
-        if let Ok(v) = env::var(var) {
-            if !v.is_empty() {
-                return Some(v);
-            }
+        if let Ok(v) = env::var(var)
+            && !v.is_empty()
+        {
+            return Some(v);
         }
     }
     None
 }
 
-const TTS_MODEL: &str = "qwen3-omni-flash";
-const TTS_VOICE: &str = "Cherry";
+// Default TTS model/voice now live in config::DEFAULT_TTS_MODEL/VOICE.
 const TTS_SAMPLE_RATE: u32 = 24000;
 
-const TTS_SYSTEM_PROMPT: &str = "You are a text-to-speech engine. Speak the user text exactly and completely, word for word. Do not add, omit, or rephrase any words. Do not respond or converse.";
+/// Anti-conversation wording matters: with a softer prompt the omni model
+/// ANSWERS instruction-like input ("Should I deploy now?" produced 23 s of
+/// unprompted advice, 6x the intended length) instead of reading it aloud.
+/// Live A/B (2026-12-22, qwen3-omni-flash): this wording reads both plain
+/// sentences (3.84 s, exact transcript) and questions verbatim (1.36 s),
+/// while "Do not respond or converse" alone rambled both times it was tried.
+const TTS_SYSTEM_PROMPT: &str = "You are a text-to-speech engine, not a chatbot. Convert the user message to speech by reading it aloud verbatim. Even if the message is a question, command, or request, you must read those exact words aloud; never answer, advise, or converse. Your entire output is the spoken form of the user's exact words.";
 
 /// Streaming chat-completions body requesting spoken audio (same shape as
-/// notify-mcp's DashScope TTS client).
-fn tts_request_body(text: &str) -> String {
+/// notify-mcp's DashScope TTS client). Voice id and model are parameters so
+/// the config/flag layers flow through.
+fn tts_request_body(text: &str, voice: &str, model: &str) -> String {
     format!(
         concat!(
             r#"{{"model":"{model}","stream":true,"stream_options":{{"include_usage":true}},"#,
@@ -1016,10 +1540,10 @@ fn tts_request_body(text: &str) -> String {
             r#"{{"role":"user","content":[{{"type":"text","text":"{user}"}}]}}],"#,
             r#""modalities":["text","audio"],"audio":{{"voice":"{voice}","format":"wav"}}}}"#
         ),
-        model = TTS_MODEL,
+        model = model,
         sys = json_escape(TTS_SYSTEM_PROMPT),
         user = json_escape(text),
-        voice = TTS_VOICE
+        voice = voice
     )
 }
 
@@ -1048,10 +1572,10 @@ fn json_escape(s: &str) -> String {
 fn extract_audio(raw: &str) -> Result<Vec<u8>, String> {
     let mut pcm = Vec::new();
     for line in raw.lines() {
-        if let Some(payload) = line.trim().strip_prefix("data: ") {
-            if let Some(bytes) = audio_from_line(payload) {
-                pcm.extend(bytes);
-            }
+        if let Some(payload) = line.trim().strip_prefix("data: ")
+            && let Some(bytes) = audio_from_line(payload)
+        {
+            pcm.extend(bytes);
         }
     }
     if pcm.is_empty() {
@@ -1148,7 +1672,8 @@ fn file_url(path: &Path) -> String {
 }
 
 /// Bare `announce` (no arguments): open the celebration page
-/// ~/Downloads/html-message-pages/celebrate.html in the default browser.
+/// (Downloads override `celebrate.html`, else the embedded copy) in the
+/// default browser.
 fn celebrate_url() -> Result<String, String> {
     let path = celebrate_path()?;
     if !path.is_file() {
@@ -1157,14 +1682,256 @@ fn celebrate_url() -> Result<String, String> {
     Ok(file_url(&path))
 }
 
-/// Path to the celebration page in ~/Downloads/html-message-pages.
+/// Path to the celebration page: `~/Downloads/html-message-pages/celebrate.html`
+/// when present, else the embedded copy extracted to the temp dir.
 fn celebrate_path() -> Result<PathBuf, String> {
-    let home = env::var("HOME")
-        .map_err(|_| "HOME not set; cannot locate celebrate page".to_string())?;
-    Ok(Path::new(&home)
-        .join("Downloads")
-        .join("html-message-pages")
-        .join("celebrate.html"))
+    celebrate_path_in(&home_dir()?)
+}
+
+fn celebrate_path_in(home: &Path) -> Result<PathBuf, String> {
+    let override_path = profile_dir(home).join("celebrate.html");
+    if override_path.is_file() {
+        return Ok(override_path);
+    }
+    Ok(embedded_pages_dir()?.join("celebrate.html"))
+}
+
+/// `announce config` — interactive terminal menu (TTY) or print the current
+/// config (no TTY). Subcommands: `config show`, `config path`,
+/// `config set <key> <value>`.
+fn run_config(args: &[String]) -> ExitCode {
+    match args.get(1).map(String::as_str) {
+        None => {
+            if std::io::stdin().is_terminal() {
+                config_menu()
+            } else {
+                config_print();
+                ExitCode::SUCCESS
+            }
+        }
+        Some("show") => config_print(),
+        Some("path") => {
+            // Must work even with a broken or unusable config: the whole
+            // point is telling the user WHERE the config lives.
+            match config::config_path() {
+                Ok(p) => println!("{}", p.display()),
+                Err(e) => {
+                    eprintln!("announce: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Some("set") => match (
+            args.get(2).map(String::as_str),
+            args.get(3).map(String::as_str),
+        ) {
+            (Some(key), Some(value)) => config_set(key, value),
+            _ => {
+                eprintln!("usage: announce config set <key> <value>");
+                ExitCode::FAILURE
+            }
+        },
+        Some(other) => {
+            eprintln!("announce: unknown config command '{other}' (use show, path, set)");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Print the current config as JSON (or the load error, naming file+key).
+/// Fails the process when the config cannot be loaded — a silent success
+/// would leave scripts trusting output that was never produced.
+fn config_print() -> ExitCode {
+    match config::Config::load() {
+        Ok(c) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&c.to_value()).unwrap_or_default()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("announce: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `announce config set <key> <value>` — validate, save atomically,
+/// preserving unknown keys.
+fn config_set(key: &str, value: &str) -> ExitCode {
+    let result = config::Config::load().and_then(|mut c| {
+        c.apply(key, value)?;
+        c.save()?;
+        Ok(c)
+    });
+    match result {
+        Ok(_) => {
+            let where_ = config::config_path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|e| e);
+            println!("saved {key} = {value} to {where_}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("announce: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Read one trimmed stdin line (interactive menu).
+fn prompt_line(prompt: &str) -> Option<String> {
+    print!("{prompt}");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    match std::io::stdin().read_line(&mut line) {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(line.trim().to_string()),
+    }
+}
+
+/// Generic sample sentence used by the config menu's voice preview.
+const VOICE_SAMPLE_TEXT: &str = "Hello, this is announce speaking with your selected voice.";
+
+/// Interactive numbered terminal menu: pick a voice (with a sample), edit
+/// settings, save. Runs only when stdin is a TTY.
+fn config_menu() -> ExitCode {
+    let mut cfg = match config::Config::load() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("announce: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    println!(
+        "announce config — editing {}",
+        config::config_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|e| e)
+    );
+    loop {
+        println!("\nCurrent settings:");
+        println!(
+            "  1) voice:             {}",
+            cfg.voice.as_deref().unwrap_or("(default)")
+        );
+        println!(
+            "  2) model:             {}",
+            cfg.model.as_deref().unwrap_or("(default)")
+        );
+        println!(
+            "  3) song:              {}",
+            cfg.song.as_deref().unwrap_or("(none)")
+        );
+        println!(
+            "  4) song_library:      {}",
+            config::effective_song_library(
+                cfg.song_library.as_deref(),
+                &home_dir().unwrap_or_default()
+            )
+            .display()
+        );
+        println!("  5) ding:              {}", cfg.ding);
+        println!("  6) speech_volume:     {}", cfg.speech_volume);
+        println!("  7) song_volume:       {}", cfg.song_volume);
+        println!("  8) ding_volume:       {}", cfg.ding_volume);
+        println!("  9) speech_timeout_secs: {}", cfg.speech_timeout_secs);
+        println!("  10) sample the current voice");
+        println!("  s) save");
+        println!("  q) quit");
+        let Some(choice) = prompt_line("choice> ") else {
+            break;
+        };
+        match choice.as_str() {
+            "1" => {
+                println!("Voices for {}:", config::DEFAULT_TTS_MODEL);
+                for (i, v) in config::KNOWN_VOICES.iter().enumerate() {
+                    println!("  {}) {}", i + 1, v);
+                }
+                println!("(Any other voice id is accepted with a warning — type it directly.)");
+                match prompt_line("voice (number or id, blank to cancel)> ") {
+                    Some(v) if !v.is_empty() => {
+                        let id = match v.parse::<usize>() {
+                            Ok(n) if n >= 1 && n <= config::KNOWN_VOICES.len() => {
+                                config::KNOWN_VOICES[n - 1].to_string()
+                            }
+                            _ => v,
+                        };
+                        if let Err(e) = cfg.apply("voice", &id) {
+                            eprintln!("announce: {e}");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "2" | "3" | "4" | "6" | "7" | "8" | "9" => {
+                let key = match choice.as_str() {
+                    "2" => "model",
+                    "3" => "song",
+                    "4" => "song_library",
+                    "6" => "speech_volume",
+                    "7" => "song_volume",
+                    "8" => "ding_volume",
+                    _ => "speech_timeout_secs",
+                };
+                let hint = if key == "song" {
+                    " (blank clears; name resolved in the song library)"
+                } else if key == "song_library" {
+                    " (blank clears; ~ paths allowed; where song names resolve)"
+                } else if key == "model" {
+                    " (blank = default)"
+                } else {
+                    ""
+                };
+                if let Some(v) = prompt_line(&format!("{key}{hint}> "))
+                    && let Err(e) = cfg.apply(key, &v)
+                {
+                    eprintln!("announce: {e}");
+                }
+            }
+            "5" => {
+                if let Some(v) = prompt_line("ding true/false> ")
+                    && let Err(e) = cfg.apply("ding", &v)
+                {
+                    eprintln!("announce: {e}");
+                }
+            }
+            "10" => {
+                // Live preview: fetch the sample sentence for the current
+                // voice and play it through the real effects.
+                let opts = AnnounceOpts::resolve(true, cfg.voice.as_deref(), &cfg);
+                let mut real = RealEffects;
+                match real.prepare_speech(VOICE_SAMPLE_TEXT, &opts) {
+                    Ok(path) => {
+                        if let Err(e) = real.play_prepared(&path, opts.speech_volume) {
+                            eprintln!("announce: {e}");
+                        }
+                        let _ = fs::remove_file(&path);
+                    }
+                    Err(e) => eprintln!("announce: {e}"),
+                }
+            }
+            "s" => match cfg.save() {
+                Ok(()) => {
+                    println!(
+                        "saved to {}",
+                        config::config_path()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|e| e)
+                    );
+                    return ExitCode::SUCCESS;
+                }
+                Err(e) => eprintln!("announce: {e}"),
+            },
+            "q" | "" => {
+                return ExitCode::SUCCESS;
+            }
+            other => eprintln!("unknown choice '{other}'"),
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 #[cfg(test)]
@@ -1184,13 +1951,17 @@ mod tests {
     #[test]
     fn resolves_by_name_alias_and_case_insensitively() {
         let dir = temp_profile_dir("ci", &["danger.html", "celebrate.html", "README.md"]);
-        assert!(resolve_profile(&dir, "DANGER", None)
-            .unwrap()
-            .ends_with("danger.html"));
+        assert!(
+            resolve_profile(&dir, "DANGER", None)
+                .unwrap()
+                .ends_with("danger.html")
+        );
         // "celebration" resolves through its known filename keyword "celebrate"
-        assert!(resolve_profile(&dir, "celebration", None)
-            .unwrap()
-            .ends_with("celebrate.html"));
+        assert!(
+            resolve_profile(&dir, "celebration", None)
+                .unwrap()
+                .ends_with("celebrate.html")
+        );
         assert!(resolve_profile(&dir, "nope", None).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1198,15 +1969,21 @@ mod tests {
     #[test]
     fn versions_are_ordinals_and_default_is_last() {
         let dir = temp_profile_dir("vers", &["danger-a.html", "danger-b.html"]);
-        assert!(resolve_profile(&dir, "danger", None)
-            .unwrap()
-            .ends_with("danger-b.html"));
-        assert!(resolve_profile(&dir, "danger", Some("1"))
-            .unwrap()
-            .ends_with("danger-a.html"));
-        assert!(resolve_profile(&dir, "danger", Some("v2"))
-            .unwrap()
-            .ends_with("danger-b.html"));
+        assert!(
+            resolve_profile(&dir, "danger", None)
+                .unwrap()
+                .ends_with("danger-b.html")
+        );
+        assert!(
+            resolve_profile(&dir, "danger", Some("1"))
+                .unwrap()
+                .ends_with("danger-a.html")
+        );
+        assert!(
+            resolve_profile(&dir, "danger", Some("v2"))
+                .unwrap()
+                .ends_with("danger-b.html")
+        );
         let err = resolve_profile(&dir, "danger", Some("3")).unwrap_err();
         assert!(err.contains("versions found: 1, 2"));
         fs::remove_dir_all(&dir).unwrap();
@@ -1214,14 +1991,21 @@ mod tests {
 
     #[test]
     fn explicit_stem_labels_win_and_default_is_numeric_max() {
-        let dir = temp_profile_dir("stem", &["danger-v1.html", "danger-v2.html", "danger-v10.html"]);
+        let dir = temp_profile_dir(
+            "stem",
+            &["danger-v1.html", "danger-v2.html", "danger-v10.html"],
+        );
         // explicit labels 1,2,10 — default is numeric max (v10), not lexical-last (v2)
-        assert!(resolve_profile(&dir, "danger", None)
-            .unwrap()
-            .ends_with("danger-v10.html"));
-        assert!(resolve_profile(&dir, "danger", Some("10"))
-            .unwrap()
-            .ends_with("danger-v10.html"));
+        assert!(
+            resolve_profile(&dir, "danger", None)
+                .unwrap()
+                .ends_with("danger-v10.html")
+        );
+        assert!(
+            resolve_profile(&dir, "danger", Some("10"))
+                .unwrap()
+                .ends_with("danger-v10.html")
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1231,9 +2015,10 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let (text, voice, song, _, rest) = parse_flags(&a).unwrap();
+        let (text, voice, voice_id, song, _, rest) = parse_flags(&a).unwrap();
         assert_eq!(text.as_deref(), Some("hi there"));
         assert!(voice);
+        assert!(voice_id.is_none());
         assert!(song.is_none());
         assert!(rest.is_empty());
 
@@ -1241,22 +2026,43 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let (text, voice, song, _, rest) = parse_flags(&a).unwrap();
+        let (text, voice, _, song, _, rest) = parse_flags(&a).unwrap();
         assert_eq!(text.as_deref(), Some("eq form"));
         assert!(!voice);
         assert!(song.is_none());
         assert_eq!(rest, vec!["some/path".to_string()]);
 
         let a: Vec<String> = ["--voice"].iter().map(|s| s.to_string()).collect();
-        let (text, voice, _, _, _) = parse_flags(&a).unwrap();
+        let (text, voice, _, _, _, _) = parse_flags(&a).unwrap();
         assert!(text.is_none());
         assert!(voice);
+
+        // --voice-id in both forms; it does NOT turn speech on by itself
+        let a: Vec<String> = ["--voice-id", "Ethan", "--text", "hi"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (text, voice, voice_id, _, _, _) = parse_flags(&a).unwrap();
+        assert_eq!(text.as_deref(), Some("hi"));
+        assert!(!voice);
+        assert_eq!(voice_id.as_deref(), Some("Ethan"));
+
+        let a: Vec<String> = ["--voice-id=Ava", "--voice", "--text=go"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (_, voice, voice_id, _, _, _) = parse_flags(&a).unwrap();
+        assert!(voice);
+        assert_eq!(voice_id.as_deref(), Some("Ava"));
+
+        let a: Vec<String> = ["--voice-id"].iter().map(|s| s.to_string()).collect();
+        assert!(parse_flags(&a).is_err());
 
         let a: Vec<String> = ["--song", "bubblegum-bolt", "--text", "go"]
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let (text, voice, song, _, rest) = parse_flags(&a).unwrap();
+        let (text, voice, _, song, _, rest) = parse_flags(&a).unwrap();
         assert_eq!(text.as_deref(), Some("go"));
         assert!(!voice);
         assert_eq!(song.as_deref(), Some("bubblegum-bolt"));
@@ -1266,7 +2072,7 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let (_, _, song, _, _) = parse_flags(&a).unwrap();
+        let (_, _, _, song, _, _) = parse_flags(&a).unwrap();
         assert_eq!(song.as_deref(), Some("/tmp/x.mp3"));
 
         let a: Vec<String> = ["--song"].iter().map(|s| s.to_string()).collect();
@@ -1276,7 +2082,7 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let (text, _, _, background, rest) = parse_flags(&a).unwrap();
+        let (text, _, _, _, background, rest) = parse_flags(&a).unwrap();
         assert_eq!(text.as_deref(), Some("hi"));
         assert_eq!(background.as_deref(), Some("aurora"));
         assert!(rest.is_empty());
@@ -1285,7 +2091,7 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let (_, _, _, background, _) = parse_flags(&a).unwrap();
+        let (_, _, _, _, background, _) = parse_flags(&a).unwrap();
         assert_eq!(background.as_deref(), Some("3"));
 
         let a: Vec<String> = ["--background"].iter().map(|s| s.to_string()).collect();
@@ -1311,7 +2117,10 @@ mod tests {
 
     #[test]
     fn html_escape_neutralizes_markup() {
-        assert_eq!(html_escape("<b class='x'>&\""), "&lt;b class=&#39;x&#39;&gt;&amp;&quot;");
+        assert_eq!(
+            html_escape("<b class='x'>&\""),
+            "&lt;b class=&#39;x&#39;&gt;&amp;&quot;"
+        );
         assert_eq!(html_escape("plain text-1.0"), "plain text-1.0");
     }
 
@@ -1320,7 +2129,9 @@ mod tests {
         let page = "<html><body><div id=\"banner\"></div><script>x();</script></body></html>";
         let out = inject_text(page, "a<b>&'\"");
         let before = out.rfind("</body>").unwrap();
-        let marker = out.find("b.innerHTML='a&lt;b&gt;&amp;&#39;&quot;'").unwrap();
+        let marker = out
+            .find("b.innerHTML='a&lt;b&gt;&amp;&#39;&quot;'")
+            .unwrap();
         assert!(marker < before);
         // injected script comes after the page's own script, so the override wins
         assert!(out.find("x();").unwrap() < marker);
@@ -1366,13 +2177,35 @@ mod tests {
 
     #[test]
     fn tts_body_carries_model_voice_and_escaped_text() {
-        let body = tts_request_body("say \"hi\"");
+        let body = tts_request_body("say \"hi\"", "Cherry", "qwen3-omni-flash");
         assert!(body.contains("\"model\":\"qwen3-omni-flash\""));
         assert!(body.contains("\"voice\":\"Cherry\""));
         assert!(body.contains("\"stream\":true"));
         assert!(body.contains("\"modalities\":[\"text\",\"audio\"]"));
         assert!(body.contains("say \\\"hi\\\""));
         assert!(!body.contains("QWEN_API_KEY"));
+        // config/flag layers flow through as parameters
+        let body = tts_request_body("go", "Ethan", "qwen3-tts-flash");
+        assert!(body.contains("\"model\":\"qwen3-tts-flash\""));
+        assert!(body.contains("\"voice\":\"Ethan\""));
+    }
+
+    /// Regression (2026-12-22): the old prompt ("Do not respond or converse")
+    /// let qwen3-omni-flash ANSWER instruction-like input instead of reading
+    /// it — "Should I deploy now?" produced 23.4 s of unprompted advice
+    /// (1,125,120 PCM bytes) where ~1.4 s was intended. The system prompt must
+    /// keep the read-verbatim-even-if-a-question clauses; softening them back
+    /// reintroduces conversational drift. (Offline assertion of the request
+    /// body only; the live A/B evidence is recorded on TTS_SYSTEM_PROMPT.)
+    #[test]
+    fn tts_system_prompt_forbids_answering_not_just_conversing() {
+        assert!(TTS_SYSTEM_PROMPT.contains("not a chatbot"));
+        assert!(TTS_SYSTEM_PROMPT.contains("verbatim"));
+        assert!(TTS_SYSTEM_PROMPT.contains("never answer, advise, or converse"));
+        // the question-shaped input itself must reach the body untouched
+        let body = tts_request_body("Should I deploy now?", "Cherry", "qwen3-omni-flash");
+        assert!(body.contains("Should I deploy now?"));
+        assert!(body.contains("never answer, advise, or converse"));
     }
 
     #[test]
@@ -1395,16 +2228,22 @@ mod tests {
     #[test]
     fn song_resolves_exact_stem_case_insensitively() {
         let dir = temp_song_dir("exact", &["bubblegum-bolt.mp3", "amber-drift.mp3"]);
-        assert!(resolve_song_in(&dir, "bubblegum-bolt")
-            .unwrap()
-            .ends_with("bubblegum-bolt.mp3"));
-        assert!(resolve_song_in(&dir, "BUBBLEGUM-BOLT")
-            .unwrap()
-            .ends_with("bubblegum-bolt.mp3"));
+        assert!(
+            resolve_song_in(&dir, "bubblegum-bolt")
+                .unwrap()
+                .ends_with("bubblegum-bolt.mp3")
+        );
+        assert!(
+            resolve_song_in(&dir, "BUBBLEGUM-BOLT")
+                .unwrap()
+                .ends_with("bubblegum-bolt.mp3")
+        );
         // full filename with extension also matches
-        assert!(resolve_song_in(&dir, "amber-drift.mp3")
-            .unwrap()
-            .ends_with("amber-drift.mp3"));
+        assert!(
+            resolve_song_in(&dir, "amber-drift.mp3")
+                .unwrap()
+                .ends_with("amber-drift.mp3")
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1412,10 +2251,18 @@ mod tests {
     fn song_substring_matches_uniquely_and_errors_when_ambiguous() {
         let dir = temp_song_dir(
             "partial",
-            &["ambient-cafe.mp3", "ambient-clock-ticking.mp3", "lullaby.mp3"],
+            &[
+                "ambient-cafe.mp3",
+                "ambient-clock-ticking.mp3",
+                "lullaby.mp3",
+            ],
         );
         // unique substring
-        assert!(resolve_song_in(&dir, "cafe").unwrap().ends_with("ambient-cafe.mp3"));
+        assert!(
+            resolve_song_in(&dir, "cafe")
+                .unwrap()
+                .ends_with("ambient-cafe.mp3")
+        );
         // ambiguous substring
         let err = resolve_song_in(&dir, "ambient").unwrap_err();
         assert!(err.contains("ambiguous song 'ambient'"), "{err}");
@@ -1468,10 +2315,7 @@ mod tests {
                 .unwrap(),
             b"hello"
         );
-        assert_eq!(
-            audio_from_line("{\"usage\":{}}"),
-            None,
-        );
+        assert_eq!(audio_from_line("{\"usage\":{}}"), None,);
         assert_eq!(
             audio_from_line("{\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}"),
             None
@@ -1513,7 +2357,10 @@ mod tests {
     #[test]
     fn pid_parse_skips_malformed_lines() {
         let entries = parse_pid_lines("12 afplay\nnot-a-pid ffplay\n\n99 lone-pid extra\nabc\n");
-        assert_eq!(entries, vec![(12, "afplay".to_string()), (99, "lone-pid".to_string())]);
+        assert_eq!(
+            entries,
+            vec![(12, "afplay".to_string()), (99, "lone-pid".to_string())]
+        );
     }
 
     #[test]
@@ -1557,6 +2404,363 @@ mod tests {
         assert!(!is_forbidden_target(999, 42, None));
     }
 
+    // --- Audio-first ordering (Effects recorder; no network/browser/audio) --
+
+    struct Recorder {
+        events: Vec<String>,
+        fail_prepare: bool,
+        fail_page_url: bool,
+        fail_open: bool,
+        /// Path of the (real) temp WAV `prepare_speech` creates on success,
+        /// so leak tests can watch it get cleaned up.
+        prepared_path: PathBuf,
+    }
+
+    impl Recorder {
+        fn new(fail_prepare: bool) -> Recorder {
+            Recorder {
+                events: Vec::new(),
+                fail_prepare,
+                fail_page_url: false,
+                fail_open: false,
+                prepared_path: env::temp_dir().join(format!(
+                    "announce-ordering-test-{}.wav",
+                    std::process::id()
+                )),
+            }
+        }
+    }
+
+    impl Effects for Recorder {
+        fn page_url(
+            &mut self,
+            target: PageTarget,
+            _text: &str,
+        ) -> Result<(String, String), String> {
+            if self.fail_page_url {
+                return Err("voice: cannot stage page".into());
+            }
+            let name = match target {
+                PageTarget::Celebrate { .. } => "celebrate",
+                PageTarget::Profile { name } => name,
+            };
+            self.events.push(format!("page:{name}"));
+            Ok(("file:///open".into(), "file:///report".into()))
+        }
+        fn ding(&mut self, _volume_pct: u64) {
+            self.events.push("ding".into());
+        }
+        fn open_page(&mut self, _url: &str) -> Result<(), String> {
+            if self.fail_open {
+                return Err("failed to open browser: no browser".into());
+            }
+            self.events.push("open".into());
+            Ok(())
+        }
+        fn start_song(&mut self, path: &Path, _volume_pct: u64) {
+            self.events.push(format!("song:{}", path.display()));
+        }
+        fn prepare_speech(&mut self, _text: &str, _opts: &AnnounceOpts) -> Result<PathBuf, String> {
+            self.events.push("prepare".into());
+            if self.fail_prepare {
+                Err("voice: HTTP 429".into())
+            } else {
+                // A real file: the orchestrator must remove it if the run
+                // fails before playback.
+                fs::write(&self.prepared_path, b"RIFF-test").unwrap();
+                Ok(self.prepared_path.clone())
+            }
+        }
+        fn play_prepared(&mut self, path: &Path, _volume_pct: u64) -> Result<(), String> {
+            self.events.push("play".into());
+            let _ = fs::remove_file(path); // mirrors RealEffects' post-play cleanup
+            Ok(())
+        }
+        fn stream_speech(&mut self, _text: &str, _opts: &AnnounceOpts) -> Result<(), String> {
+            self.events.push("stream".into());
+            Ok(())
+        }
+    }
+
+    fn ordering_opts() -> AnnounceOpts {
+        AnnounceOpts {
+            voice: true,
+            voice_id: "Cherry".into(),
+            model: "qwen3-omni-flash".into(),
+            ding: true,
+            speech_timeout_secs: 120,
+            speech_volume: 100,
+            song_volume: 100,
+            ding_volume: 100,
+        }
+    }
+
+    /// Same but with the ding suppressed (config `ding: false`).
+    fn ordering_opts_no_ding() -> AnnounceOpts {
+        let mut o = ordering_opts();
+        o.ding = false;
+        o
+    }
+
+    #[test]
+    fn audio_first_ordering_prepare_then_ding_open_play() {
+        let mut rec = Recorder::new(false);
+        let url = run_announcement(
+            &mut rec,
+            "hello",
+            PageTarget::Celebrate { background: None },
+            None,
+            &ordering_opts(),
+        )
+        .unwrap();
+        assert_eq!(url, "file:///report");
+        // prepare (complete audio) FIRST, then ding + open page + play.
+        // page must exist before open, play strictly after open.
+        let idx = |e: &str| rec.events.iter().position(|x| x == e).unwrap();
+        assert_eq!(rec.events[0], "prepare", "order: {:?}", rec.events);
+        assert!(
+            idx("page:celebrate") < idx("open"),
+            "order: {:?}",
+            rec.events
+        );
+        assert!(idx("open") < idx("play"), "order: {:?}", rec.events);
+    }
+
+    #[test]
+    fn danger_opens_at_once_and_streams_after() {
+        let mut rec = Recorder::new(false);
+        run_announcement(
+            &mut rec,
+            "hello",
+            PageTarget::Profile { name: "danger" },
+            None,
+            &ordering_opts(),
+        )
+        .unwrap();
+        // danger is the exception: NO prepare wait — page opens at once,
+        // speech streams afterwards.
+        assert_eq!(
+            rec.events,
+            vec![
+                "page:danger".to_string(),
+                "ding".to_string(),
+                "open".to_string(),
+                "stream".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn danger_with_song_still_fails_before_any_side_effect_at_the_caller() {
+        // Song resolution/validation happens before run_announcement (see
+        // main + handle_announce_call); this asserts the danger branch still
+        // starts a pre-resolved song after opening, not before.
+        let mut rec = Recorder::new(false);
+        run_announcement(
+            &mut rec,
+            "hello",
+            PageTarget::Profile { name: "danger" },
+            Some(Path::new("/songs/a.mp3")),
+            &ordering_opts(),
+        )
+        .unwrap();
+        let open = rec.events.iter().position(|e| e == "open").unwrap();
+        let song = rec
+            .events
+            .iter()
+            .position(|e| e.starts_with("song:"))
+            .unwrap();
+        assert!(open < song, "order: {:?}", rec.events);
+    }
+
+    #[test]
+    fn page_still_opens_when_speech_prepare_fails() {
+        let mut rec = Recorder::new(true);
+        let out = run_announcement(
+            &mut rec,
+            "hello",
+            PageTarget::Celebrate { background: None },
+            None,
+            &ordering_opts(),
+        );
+        // Page opened anyway; prepare failure returned as the error after.
+        assert!(
+            rec.events.contains(&"open".to_string()),
+            "order: {:?}",
+            rec.events
+        );
+        assert_eq!(out.unwrap_err(), "voice: HTTP 429");
+        // and no play of a nonexistent prepared file
+        assert!(!rec.events.contains(&"play".to_string()));
+    }
+
+    #[test]
+    fn non_danger_profile_also_prepares_before_open() {
+        let mut rec = Recorder::new(false);
+        run_announcement(
+            &mut rec,
+            "hello",
+            PageTarget::Profile {
+                name: "celebration",
+            },
+            None,
+            &ordering_opts(),
+        )
+        .unwrap();
+        assert_eq!(rec.events[0], "prepare", "order: {:?}", rec.events);
+        assert!(rec.events.contains(&"open".to_string()));
+        assert!(rec.events.last() == Some(&"play".to_string()));
+    }
+
+    #[test]
+    fn song_starts_after_page_opens_and_volume_scale_maps_percent() {
+        let mut rec = Recorder::new(false);
+        run_announcement(
+            &mut rec,
+            "hello",
+            PageTarget::Celebrate { background: None },
+            Some(Path::new("/songs/a.mp3")),
+            &ordering_opts(),
+        )
+        .unwrap();
+        let open = rec.events.iter().position(|e| e == "open").unwrap();
+        let song = rec
+            .events
+            .iter()
+            .position(|e| e.starts_with("song:"))
+            .unwrap();
+        let play = rec.events.iter().position(|e| e == "play").unwrap();
+        assert!(open < song && song < play, "order: {:?}", rec.events);
+        assert_eq!(volume_scale(100), "1.00");
+        assert_eq!(volume_scale(0), "0.00");
+        assert_eq!(volume_scale(55), "0.55");
+    }
+
+    #[test]
+    fn ding_false_suppresses_the_ding_in_the_normal_flow() {
+        let mut rec = Recorder::new(false);
+        run_announcement(
+            &mut rec,
+            "hello",
+            PageTarget::Celebrate { background: None },
+            None,
+            &ordering_opts_no_ding(),
+        )
+        .unwrap();
+        assert!(
+            !rec.events.contains(&"ding".to_string()),
+            "ding=false must not ding: {:?}",
+            rec.events
+        );
+        // The rest of the announcement still happens.
+        assert!(rec.events.contains(&"open".to_string()));
+        assert!(rec.events.contains(&"play".to_string()));
+    }
+
+    #[test]
+    fn ding_false_suppresses_the_ding_in_the_danger_flow() {
+        let mut rec = Recorder::new(false);
+        run_announcement(
+            &mut rec,
+            "hello",
+            PageTarget::Profile { name: "danger" },
+            None,
+            &ordering_opts_no_ding(),
+        )
+        .unwrap();
+        assert_eq!(
+            rec.events,
+            vec!["page:danger".to_string(), "open".to_string(), "stream".to_string()],
+            "ding=false must not ding in the danger flow"
+        );
+    }
+
+    #[test]
+    fn prepared_wav_is_removed_when_page_staging_fails() {
+        let mut rec = Recorder::new(false);
+        rec.fail_page_url = true;
+        let out = run_announcement(
+            &mut rec,
+            "hello",
+            PageTarget::Celebrate { background: None },
+            None,
+            &ordering_opts(),
+        );
+        assert!(out.is_err());
+        assert!(
+            !rec.prepared_path.exists(),
+            "temp WAV leaked after page_url failure"
+        );
+    }
+
+    #[test]
+    fn prepared_wav_is_removed_when_open_page_fails() {
+        let mut rec = Recorder::new(false);
+        rec.fail_open = true;
+        let out = run_announcement(
+            &mut rec,
+            "hello",
+            PageTarget::Celebrate { background: None },
+            None,
+            &ordering_opts(),
+        );
+        assert!(out.is_err());
+        assert!(
+            !rec.prepared_path.exists(),
+            "temp WAV leaked after open_page failure"
+        );
+    }
+
+    #[test]
+    fn voice_warning_fires_only_for_voice_on_with_unknown_id() {
+        // Speech off: never warn, whatever the voice id.
+        assert!(voice_warning(false, "Totally-Bogus", "qwen3-omni-flash").is_none());
+        // Speech on, documented voice: no warning.
+        assert!(voice_warning(true, "Cherry", "qwen3-omni-flash").is_none());
+        // Speech on, unknown voice: warn, and name the RESOLVED model.
+        let w = voice_warning(true, "Totally-Bogus", "some-other-model").unwrap();
+        assert!(w.contains("some-other-model"), "warning: {w}");
+        assert!(w.contains("Totally-Bogus"), "warning: {w}");
+    }
+
+    #[test]
+    fn prepare_ding_stages_content_atomically_without_piling_files() {
+        let path = prepare_ding().expect("prepare_ding");
+        // One stable content path, holding the real bytes.
+        assert_eq!(path, env::temp_dir().join("announce-ding.wav"));
+        let bytes = fs::read(&path).expect("read staged ding");
+        assert_eq!(bytes, DING_WAV_BYTES);
+        // Staging copy is gone — nothing accumulates in temp.
+        let staged = env::temp_dir().join(format!(
+            "announce-ding-{}.wav.tmp",
+            std::process::id()
+        ));
+        assert!(!staged.exists(), "staging file left behind: {}", staged.display());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sweep_stale_page_dirs_removes_only_aged_entries() {
+        let root = env::temp_dir().join(format!("announce-sweep-test-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        // A stale STRAY FILE (aged mtime 2h into the past) and a fresh dir.
+        // Directories cannot be utimes-d via std, so the aged entry is a
+        // file — the sweep handles both and the age check is identical.
+        let old = root.join("announce-pages-999001");
+        let fresh = root.join("announce-pages-999002");
+        fs::write(&old, b"stray").unwrap();
+        fs::create_dir_all(&fresh).unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&old).unwrap();
+        let aged = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        f.set_times(std::fs::FileTimes::new().set_modified(aged)).unwrap();
+        drop(f);
+        sweep_stale_page_dirs(&root);
+        assert!(!old.exists(), "stale page entry must be swept");
+        assert!(fresh.exists(), "fresh page dir must NEVER be swept");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+
     /// Manual check (`cargo test -- --ignored`): run the real --background
     /// pipeline (read celebrate page → inject text + style) for aurora AND
     /// crt, write the temp pages, WITHOUT opening a browser. Asserts each
@@ -1587,10 +2791,21 @@ mod tests {
         }
         // the two rendered pages must not carry identical background CSS
         assert_ne!(pages[0].1, pages[1].1, "aurora and crt pages identical");
-        assert!(!pages[0].1.contains("announce-scan"), "aurora page got crt keyframes");
-        assert!(!pages[1].1.contains("announce-aurora"), "crt page got aurora keyframes");
+        assert!(
+            !pages[0].1.contains("announce-scan"),
+            "aurora page got crt keyframes"
+        );
+        assert!(
+            !pages[1].1.contains("announce-aurora"),
+            "crt page got aurora keyframes"
+        );
         for (bg, _) in &pages {
-            println!("temp page written: {}", env::temp_dir().join(format!("announce-{bg}-check.html")).display());
+            println!(
+                "temp page written: {}",
+                env::temp_dir()
+                    .join(format!("announce-{bg}-check.html"))
+                    .display()
+            );
         }
     }
 }
@@ -1608,8 +2823,178 @@ mod profile_text_tests {
     #[test]
     fn redirect_page_escapes_script_breakers() {
         let html = redirect_page("file:///x.html#banner-text=</script>\"\\");
-        assert!(!html.contains("</script>\""), "script element can be closed: {html}");
+        assert!(
+            !html.contains("</script>\""),
+            "script element can be closed: {html}"
+        );
         assert!(html.contains("\\u003c/script>"));
         assert!(html.contains("location.replace("));
+    }
+}
+
+#[cfg(test)]
+mod portability_tests {
+    use super::*;
+
+    /// Fresh temp HOME with NO Downloads dir: every known profile resolves
+    /// from the embedded pages and the generated text page builds from the
+    /// embedded celebration page. No browser, audio, network or real HOME.
+    fn fresh_home(tag: &str) -> PathBuf {
+        let home = env::temp_dir().join(format!("announce-home-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    /// Minimal percent-decode for a file:// URL produced by `file_url`.
+    fn url_path(url: &str) -> PathBuf {
+        let rest = url.strip_prefix("file://").expect("file url");
+        let bytes = rest.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                out.push(u8::from_str_radix(&rest[i + 1..i + 3], 16).expect("percent escape"));
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        PathBuf::from(String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn embedded_pages_resolve_all_profiles_with_fresh_home() {
+        let home = fresh_home("profiles");
+        assert!(
+            !profile_dir(&home).exists(),
+            "test home must have no Downloads"
+        );
+        for (name, _) in &KNOWN_PROFILES {
+            let path = get_profile_in(&home, name, None).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(path.is_file(), "{name}: resolved path missing: {path:?}");
+            let html = fs::read_to_string(&path).unwrap();
+            // every page parses its text from the #banner-text fragment
+            assert!(
+                html.contains("p.get('banner-text') || p.get('banner_text')"),
+                "{name}: banner-text script block missing"
+            );
+        }
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn downloads_override_wins_over_embedded() {
+        let home = fresh_home("override");
+        let dir = profile_dir(&home);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("danger.html"), "<html>OVERRIDE-MARKER</html>").unwrap();
+        let path = get_profile_in(&home, "danger", None).unwrap();
+        assert!(path.starts_with(&dir), "override dir must win: {path:?}");
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("OVERRIDE-MARKER"),
+            "resolved the embedded copy instead of the Downloads override"
+        );
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn text_page_builds_from_embedded_celebrate_without_downloads() {
+        let home = fresh_home("textpage");
+        assert!(!profile_dir(&home).exists());
+        // the celebration base resolves to the embedded copy
+        let base = celebrate_path_in(&home).unwrap();
+        assert!(base.is_file(), "embedded celebrate page missing: {base:?}");
+        assert!(
+            base.starts_with(env::temp_dir()),
+            "base must be the temp copy"
+        );
+        // the generated text page is written and carries the injected text
+        let url = text_page_url_in(&home, "PORTABLE-HELLO", None).unwrap();
+        let path = url_path(&url);
+        assert!(path.is_file(), "generated page missing: {path:?}");
+        let html = fs::read_to_string(&path).unwrap();
+        assert!(
+            html.contains("PORTABLE-HELLO"),
+            "text not injected into generated page"
+        );
+        assert!(
+            html.contains("p.get('banner-text')"),
+            "generated page lost the celebration text contract"
+        );
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn missing_song_library_clear_error_for_names_absolute_paths_still_work() {
+        let missing = env::temp_dir().join(format!("announce-no-lib-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&missing);
+        // name lookup without a library: clear error, not a panic
+        let err = resolve_song_in(&missing, "some-song").unwrap_err();
+        assert!(
+            err.contains("cannot read song library")
+                && err.contains(&missing.display().to_string()),
+            "{err}"
+        );
+        // an explicit existing .mp3 path still resolves with no library
+        let dir = env::temp_dir().join(format!("announce-libless-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let abs = dir.join("somewhere.mp3");
+        fs::write(&abs, b"id3").unwrap();
+        assert_eq!(
+            resolve_song_in(&missing, abs.to_str().unwrap()).unwrap(),
+            abs.canonicalize().unwrap()
+        );
+        // but a missing path still fails clearly
+        assert!(resolve_song_in(&missing, "/no/such/song.mp3").is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn each_embedded_page_carries_the_banner_text_script_block() {
+        // The copies in assets/pages must keep the pages' text contract:
+        // every page parses #banner-text from the URL fragment (the exact
+        // script block shipped in the author's ~/Downloads set).
+        for (fname, html) in &EMBEDDED_PAGES {
+            assert!(
+                html.contains("p.get('banner-text') || p.get('banner_text')"),
+                "{fname}: banner-text script block missing or altered"
+            );
+        }
+    }
+
+    #[test]
+    fn no_tracked_file_contains_a_personal_absolute_path() {
+        // Built from parts so this source file itself stays free of the
+        // literal this test exists to reject.
+        let needle = concat!("/", "Users", "/");
+        let out = std::process::Command::new("git")
+            .args(["-C", env!("CARGO_MANIFEST_DIR"), "ls-files", "-z"])
+            .output()
+            .expect("git ls-files");
+        assert!(out.status.success(), "git ls-files failed");
+        let mut offenders = Vec::new();
+        for f in out.stdout.split(|b| *b == 0) {
+            if f.is_empty() {
+                continue;
+            }
+            let path =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join(String::from_utf8_lossy(f).as_ref());
+            let Ok(bytes) = fs::read(&path) else {
+                continue; // unreadable (e.g. submodule gitlink) — skip
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            if text.contains(needle) {
+                offenders.push(String::from_utf8_lossy(f).into_owned());
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "tracked files contain a personal absolute home path: {offenders:?}"
+        );
     }
 }
