@@ -105,7 +105,7 @@ pub struct AnnounceOpts {
 impl AnnounceOpts {
     /// Resolve from `voice` flag + optional voice-id override + config.
     /// Warns (stderr) ONLY when speech is actually on (`voice == true`) and
-    /// the resolved voice id is not in the documented list — a
+    /// the resolved voice id is not in the verified list — a
     /// non-speech announcement must stay silent about TTS settings.
     pub fn resolve(voice: bool, voice_id: Option<&str>, cfg: &config::Config) -> AnnounceOpts {
         let resolved_voice_id = config::effective_voice_id(voice_id, cfg.voice.as_deref());
@@ -131,8 +131,8 @@ impl AnnounceOpts {
 }
 
 /// Pure warning decision so tests stay hermetic: `Some(message)` when a
-/// speech-on announcement uses a voice id whose documented status is
-/// uncertain. The documented list (`config::KNOWN_VOICES`) describes the
+/// speech-on announcement uses a voice id whose verified status is
+/// uncertain. The verified list (`config::KNOWN_VOICES`) describes the
 /// DEFAULT model; for any other resolved model the list cannot say whether
 /// the voice is valid, so the message says it cannot be checked instead of
 /// implying the voice is wrong.
@@ -142,7 +142,7 @@ fn voice_warning(voice: bool, voice_id: &str, model: &str) -> Option<String> {
     }
     if model != config::DEFAULT_TTS_MODEL {
         return Some(format!(
-            "voice: '{voice_id}' on model {model} — the documented voice list is for {} only, so this voice cannot be checked here; using it anyway",
+            "voice: '{voice_id}' on model {model} — the verified voice list is for {} only, so this voice cannot be checked here; using it anyway",
             config::DEFAULT_TTS_MODEL
         ));
     }
@@ -150,7 +150,7 @@ fn voice_warning(voice: bool, voice_id: &str, model: &str) -> Option<String> {
         return None;
     }
     Some(format!(
-        "voice: '{}' is not in the documented voice list for {model} (documented: {}); using it anyway",
+        "voice: '{}' is not in the verified voice list for {model} (verified: {}); using it anyway",
         voice_id,
         config::KNOWN_VOICES.join(", ")
     ))
@@ -1873,7 +1873,7 @@ fn config_menu() -> ExitCode {
         };
         match choice.as_str() {
             "1" => {
-                println!("Voices for {}:", config::DEFAULT_TTS_MODEL);
+                println!("Verified voices for {}:", config::DEFAULT_TTS_MODEL);
                 for (i, v) in config::KNOWN_VOICES.iter().enumerate() {
                     println!("  {}) {}", i + 1, v);
                 }
@@ -2752,12 +2752,12 @@ mod tests {
         // Speech off: never warn, whatever the voice id.
         assert!(voice_warning(false, "Totally-Bogus", "qwen3-omni-flash").is_none());
         assert!(voice_warning(false, "Cherry", "some-other-model").is_none());
-        // Speech on, documented voice, default model: no warning.
+        // Speech on, verified voice, default model: no warning.
         assert!(voice_warning(true, "Cherry", "qwen3-omni-flash").is_none());
         // Speech on, unknown voice, default model: warn, and name the model.
         let w = voice_warning(true, "Totally-Bogus", "qwen3-omni-flash").unwrap();
         assert!(
-            w.contains("not in the documented voice list"),
+            w.contains("not in the verified voice list"),
             "warning: {w}"
         );
         assert!(w.contains("Totally-Bogus"), "warning: {w}");
@@ -2766,7 +2766,7 @@ mod tests {
         let w = voice_warning(true, "Totally-Bogus", "some-other-model").unwrap();
         assert!(w.contains("cannot be checked"), "warning: {w}");
         assert!(
-            !w.contains("not in the documented voice list"),
+            !w.contains("not in the verified voice list"),
             "warning: {w}"
         );
         assert!(w.contains("some-other-model"), "warning: {w}");

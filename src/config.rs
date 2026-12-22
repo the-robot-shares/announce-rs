@@ -15,15 +15,16 @@ use serde_json::{Map, Value};
 pub const DEFAULT_TTS_MODEL: &str = "qwen3-omni-flash";
 pub const DEFAULT_TTS_VOICE: &str = "Cherry";
 
-/// Voice ids documented for the default model (`qwen3-omni-flash`).
-/// Source: Alibaba Model Studio Qwen-Omni docs —
-/// https://www.alibabacloud.com/help/en/model-studio/qwen-omni-turbo
-/// As of 2026-12 those pages publish voice tables only for the newer
-/// qwen3.8-omni realtime models (Tina/Ethan/longanlingxin), which do not
-/// apply here, so only `Cherry` (this repo's long-standing omni default,
-/// verified working against the endpoint) is listed. Unlisted ids are still
-/// accepted, with a stderr warning.
-pub const KNOWN_VOICES: [&str; 1] = ["Cherry"];
+/// Voice ids verified for the default model (`qwen3-omni-flash`).
+/// Each entry was confirmed by a live TTS request against the endpoint on
+/// 2026-12-22 — the list is NOT taken from the Alibaba Model Studio
+/// documentation pages (https://www.alibabacloud.com/help/en/model-studio/qwen-omni-turbo),
+/// which as of 2026-12 publish voice tables only for the newer qwen3.8-omni
+/// realtime models that do not apply here. `Cherry` is the default.
+/// Unlisted ids are still accepted, with a stderr warning.
+pub const KNOWN_VOICES: [&str; 8] = [
+    "Cherry", "Serena", "Ethan", "Chelsie", "Jennifer", "Aiden", "Ryan", "Vivian",
+];
 
 /// Parsed config file. Missing keys (or a missing file) fall back to today's
 /// defaults; only `ding` has a non-None default (`true`).
@@ -347,7 +348,7 @@ pub fn effective_voice_id(cli: Option<&str>, cfg_voice: Option<&str>) -> String 
     DEFAULT_TTS_VOICE.to_string()
 }
 
-/// True when `id` is in the documented voice list for the default model.
+/// True when `id` is in the verified voice list for the default model.
 pub fn is_known_voice(id: &str) -> bool {
     KNOWN_VOICES.iter().any(|v| v.eq_ignore_ascii_case(id))
 }

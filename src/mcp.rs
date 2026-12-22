@@ -35,7 +35,7 @@ fn tool_definition() -> Value {
                 },
                 "voice_id": {
                     "type": "string",
-                    "description": "TTS voice id for this call (overrides the config voice). Default: Cherry. Unlisted ids are accepted with a warning. Does not turn speech on by itself — pair with voice=true."
+                    "description": "TTS voice id for this call (overrides the config voice). Verified voices: Cherry (default), Serena, Ethan, Chelsie, Jennifer, Aiden, Ryan, Vivian. Unlisted ids are accepted with a warning. Does not turn speech on by itself — pair with voice=true."
                 },
                 "song": {
                     "type": "string",
