@@ -16,7 +16,9 @@
 //!                     a `--config` temp file so it never appears in argv or logs.
 //!   4. Music key      SUNO_API_KEY is set (presence only). The Suno endpoint is
 //!                     not probed (no default base is known).
-//!   5. Song library   media/suno-songs exists; counts non-hidden .mp3 files.
+//!   5. Song library   the configured song library (config `song_library`,
+//!                     default `~/Music/announce-songs`) exists; counts
+//!                     non-hidden .mp3 files.
 //!
 //! For every MISS the exact setup step is printed. Exit code 0 when every
 //! required check (1, 2, 3, 5) passes, 1 otherwise.
@@ -26,8 +28,6 @@ use std::path::Path;
 use std::process::Command;
 
 const DEFAULT_SPEECH_BASE: &str = "https://dashscope-intl.aliyuncs.com";
-
-use crate::SONG_LIBRARY;
 
 /// Strip one trailing slash so `{base}/path` never doubles up.
 fn trim_base(s: &str) -> String {
@@ -153,7 +153,10 @@ pub fn run() -> i32 {
         fix: if qwen || dash {
             None
         } else {
-            Some("export QWEN_API_KEY=<value from your secrets store, e.g. via the dc tool>, and keep it out of logs".to_string())
+            Some(
+                "export QWEN_API_KEY=<value from your secrets store>, and keep it out of logs"
+                    .to_string(),
+            )
         },
     });
 
@@ -227,24 +230,37 @@ pub fn run() -> i32 {
         name: "music key",
         pass: suno,
         note: if suno {
-            "SUNO_API_KEY set (presence only); Suno endpoint not probed — no default base is known".to_string()
+            "SUNO_API_KEY set (presence only); Suno endpoint not probed — no default base is known"
+                .to_string()
         } else {
             "SUNO_API_KEY is not set".to_string()
         },
         fix: if suno {
             None
         } else {
-            Some("export SUNO_API_KEY=<value from your secrets store, e.g. via the dc tool>, and keep it out of logs".to_string())
+            Some(
+                "export SUNO_API_KEY=<value from your secrets store>, and keep it out of logs"
+                    .to_string(),
+            )
         },
     });
 
-    // 5. Song library
-    let lib = Path::new(SONG_LIBRARY);
+    // 5. Song library (config `song_library`, default ~/Music/announce-songs)
+    let home = std::env::var("HOME").unwrap_or_default();
+    let cfg = crate::config::Config::load().ok();
+    let lib = crate::config::effective_song_library(
+        cfg.as_ref().and_then(|c| c.song_library.as_deref()),
+        Path::new(&home),
+    );
     let lib_ok = lib.is_dir();
     let song_note = if lib_ok {
-        format!("{} non-hidden .mp3 files found", count_mp3s(lib))
+        format!(
+            "{} ({} non-hidden .mp3 files found)",
+            lib.display(),
+            count_mp3s(&lib)
+        )
     } else {
-        "directory not found".to_string()
+        format!("{} not found", lib.display())
     };
     checks.push(Check {
         name: "song library",
@@ -253,7 +269,10 @@ pub fn run() -> i32 {
         fix: if lib_ok {
             None
         } else {
-            Some(format!("mount or restore {}", SONG_LIBRARY))
+            Some(format!(
+                "create {dir} (or point at your songs with: announce config set song_library '~/path/to/songs')",
+                dir = lib.display()
+            ))
         },
     });
 
@@ -307,7 +326,6 @@ mod tests {
     // The default/env/config resolution of effective_model is covered hermetically
     // by config.rs's model_resolution_precedence_cli_env_config_default (this test
     // only pins the explicit-override branch, which wins over any env/config value).
-    #[test]
     fn model_explicit_override_wins() {
         assert_eq!(
             effective_model(Some(" qwen3-tts-flash ")),

@@ -34,6 +34,9 @@ pub struct Config {
     /// Default song for text announcements (never `stop`, `doctor`, `config`,
     /// or text-less page opens).
     pub song: Option<String>,
+    /// Directory `--song`/`song` names resolve against. `~` is expanded to
+    /// the home directory. Default: `~/Music/announce-songs`.
+    pub song_library: Option<String>,
     pub ding: bool,
     /// 0-100 percent, mapped to afplay `-v` (pct/100) and ffplay `-volume`.
     pub speech_volume: u64,
@@ -51,6 +54,7 @@ impl Default for Config {
             voice: None,
             model: None,
             song: None,
+            song_library: None,
             ding: true,
             speech_volume: 100,
             song_volume: 100,
@@ -101,7 +105,7 @@ impl Config {
         let mut c = Config::default();
         for (k, val) in obj {
             match k.as_str() {
-                "voice" | "model" | "song" => {
+                "voice" | "model" | "song" | "song_library" => {
                     c.set_opt_string(k, val)
                         .map_err(|e| config_err(path, k, &e))?;
                 }
@@ -139,6 +143,7 @@ impl Config {
             "voice" => self.voice = v,
             "model" => self.model = v,
             "song" => self.song = v,
+            "song_library" => self.song_library = v,
             _ => unreachable!(),
         }
         Ok(())
@@ -162,13 +167,14 @@ impl Config {
     /// Empty string (or `null`/`none`) clears the string keys.
     pub fn apply(&mut self, key: &str, value: &str) -> Result<(), String> {
         match key {
-            "voice" | "model" | "song" => {
+            "voice" | "model" | "song" | "song_library" => {
                 let clear = matches!(value, "" | "null" | "none");
                 let v = if clear { None } else { Some(value.to_string()) };
                 match key {
                     "voice" => self.voice = v,
                     "model" => self.model = v,
-                    _ => self.song = v,
+                    "song" => self.song = v,
+                    _ => self.song_library = v,
                 }
                 Ok(())
             }
@@ -214,7 +220,7 @@ impl Config {
                 Ok(())
             }
             _ => Err(format!(
-                "unknown config key '{key}'; known keys: voice, model, song, ding, \
+                "unknown config key '{key}'; known keys: voice, model, song, song_library, ding, \
                  speech_volume, song_volume, ding_volume, speech_timeout_secs"
             )),
         }
@@ -226,6 +232,7 @@ impl Config {
         obj.insert("voice".into(), opt_str(&self.voice));
         obj.insert("model".into(), opt_str(&self.model));
         obj.insert("song".into(), opt_str(&self.song));
+        obj.insert("song_library".into(), opt_str(&self.song_library));
         obj.insert("ding".into(), Value::Bool(self.ding));
         obj.insert("speech_volume".into(), Value::from(self.speech_volume));
         obj.insert("song_volume".into(), Value::from(self.song_volume));
@@ -272,6 +279,25 @@ fn opt_str(v: &Option<String>) -> Value {
     match v {
         Some(s) => Value::String(s.clone()),
         None => Value::Null,
+    }
+}
+
+/// Expand a leading `~` (or `~/rest`) to `home`; anything else passes
+/// through unchanged. A bare `~` (no path separator) is the home itself.
+pub fn expand_tilde(spec: &str, home: &Path) -> PathBuf {
+    match spec.strip_prefix("~/").or_else(|| spec.strip_prefix("~\\")) {
+        Some(rest) => home.join(rest),
+        None if spec == "~" => home.to_path_buf(),
+        None => PathBuf::from(spec),
+    }
+}
+
+/// Directory `--song`/`song` names are resolved against: the config
+/// `song_library` (`~` expanded) when set, else `~/Music/announce-songs`.
+pub fn effective_song_library(cfg: Option<&str>, home: &Path) -> PathBuf {
+    match cfg.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(spec) => expand_tilde(spec, home),
+        None => home.join("Music").join("announce-songs"),
     }
 }
 
@@ -422,6 +448,58 @@ mod tests {
         c.apply("voice", "Ethan").unwrap();
         c.apply("voice", "").unwrap();
         assert!(c.voice.is_none());
+    }
+
+    #[test]
+    fn song_library_key_parses_clears_and_defaults() {
+        let p = tmp("songlib");
+        fs::write(&p, r#"{"song_library":"~/my-songs"}"#).unwrap();
+        let c = Config::load_from(&p).unwrap();
+        assert_eq!(c.song_library.as_deref(), Some("~/my-songs"));
+        // null clears, like the other string keys
+        fs::write(&p, r#"{"song_library":null}"#).unwrap();
+        assert!(Config::load_from(&p).unwrap().song_library.is_none());
+        // non-string is rejected with the file + key named
+        fs::write(&p, r#"{"song_library":7}"#).unwrap();
+        let err = Config::load_from(&p).unwrap_err();
+        assert!(err.contains("'song_library'"), "{err}");
+        // config set / clear round trip
+        let mut c = Config::default();
+        c.apply("song_library", "~/songs").unwrap();
+        assert_eq!(c.song_library.as_deref(), Some("~/songs"));
+        c.apply("song_library", "").unwrap();
+        assert!(c.song_library.is_none());
+        fs::remove_file(&p).ok();
+    }
+
+    #[test]
+    fn expand_tilde_and_default_library() {
+        let home = Path::new("/home/tester");
+        assert_eq!(
+            expand_tilde("~/songs", home),
+            PathBuf::from("/home/tester/songs")
+        );
+        assert_eq!(expand_tilde("~", home), PathBuf::from("/home/tester"));
+        assert_eq!(expand_tilde("/abs/path", home), PathBuf::from("/abs/path"));
+        assert_eq!(expand_tilde("relative", home), PathBuf::from("relative"));
+        // mid-string ~ is literal (not a home reference)
+        assert_eq!(expand_tilde("a~b", home), PathBuf::from("a~b"));
+
+        // config value wins, ~ expanded
+        assert_eq!(
+            effective_song_library(Some("~/lib"), home),
+            PathBuf::from("/home/tester/lib")
+        );
+        // blank/whitespace falls back to the default
+        assert_eq!(
+            effective_song_library(Some("  "), home),
+            PathBuf::from("/home/tester/Music/announce-songs")
+        );
+        // default under $HOME
+        assert_eq!(
+            effective_song_library(None, home),
+            PathBuf::from("/home/tester/Music/announce-songs")
+        );
     }
 
     #[test]

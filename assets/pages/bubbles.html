@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<!--
+  ============================================================================
+  CONTRACT — themed announce page (template: celebrate.html)
+  ============================================================================
+  This page is opened by the announce tooling via a generated redirect page
+  carrying the message in the URL FRAGMENT:
+      bubbles.html#banner-text=<text>
+  (macOS `open` drops ?query strings on file:// URLs — only the fragment
+  survives. A ?query is accepted too for http(s) usage.)
+
+  WHERE THE TEXT JS LIVES: the single <script> block at the bottom. It reads
+  location.hash, parses banner-text / banner_text (fallback 'Ready!') and
+  sub-text / sub_text (fallback: current timestamp), then renders into
+  #banner. THAT LOGIC IS THE CONTRACT — keep it verbatim when theming.
+
+  WHAT TO SWAP PER THEME (everything else stays):
+    1. <title>
+    2. The theme scene — this page is now FULLY RENDERED: the entire scene
+       (animated dusk backdrop, light rays, three parallax bubble layers with
+       specular highlights, rim light, iridescent sheen and heart glints) is
+       dynamic CSS/SVG-style rendering. There is NO art file, no <img> and no
+       url() anywhere — the theme swap is pure CSS.
+    3. The CSS motion layer (backdrop drift, rays, .bubble rise/sway, sheen,
+       heart shimmer) — pure CSS only, no JS-driven animation, no external
+       requests.
+    4. #banner text-shadow / background tints to match the scene palette.
+
+  REDUCED MOTION: prefers-reduced-motion: reduce stops every animation but
+  the scene still RENDERS as a fully visible static composition (bubbles stay
+  scattered across the viewport via their base transform) — never a blank page.
+
+  Self-contained single file. Zero external requests.
+  ============================================================================
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>🫧 Bubbles</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#241505;
+    font-family:-apple-system,'Segoe UI',sans-serif}
+
+  /* ================= Dynamic backdrop: drifting dusk gradient ============= */
+  .sky{position:fixed;inset:-20%;z-index:0;
+    background:
+      radial-gradient(60% 50% at 30% 20%, rgba(255,166,77,.38), transparent 70%),
+      radial-gradient(50% 45% at 75% 62%, rgba(255,110,84,.26), transparent 70%),
+      radial-gradient(48% 42% at 55% 85%, rgba(255,214,140,.22), transparent 70%),
+      linear-gradient(180deg,#1c1106 0%,#3a2410 45%,#241505 100%);
+    animation:drift 26s ease-in-out infinite alternate;will-change:transform}
+  @keyframes drift{
+    from{transform:translate3d(-2%,-1%,0) scale(1.02)}
+    to  {transform:translate3d(2%,1.5%,0)  scale(1.06)}}
+
+  /* --- Soft light rays fanning up from the bottom --- */
+  .rays{position:fixed;inset:-45%;z-index:0;pointer-events:none;opacity:.13;
+    background:repeating-conic-gradient(from 0deg at 50% 118%,
+      rgba(255,214,140,.55) 0deg 4deg, transparent 4deg 13deg);
+    -webkit-mask-image:radial-gradient(55% 55% at 50% 60%, #000 25%, transparent 72%);
+    mask-image:radial-gradient(55% 55% at 50% 60%, #000 25%, transparent 72%);
+    animation:rayspin 110s linear infinite;will-change:transform}
+  @keyframes rayspin{to{transform:rotate(360deg)}}
+
+  /* ================= Bubble layers: 3 parallax depth planes =============== */
+  /* near = big / fast / blurriest, mid = medium, far = small / slow / sharp */
+  .layer{position:fixed;inset:0;overflow:hidden;pointer-events:none}
+  .l-far {z-index:1}
+  .l-mid {z-index:2}
+  .l-near{z-index:3}
+  .l-near .bubble{filter:blur(2.5px)}
+  .l-mid  .bubble{filter:blur(1px)}
+
+  .bubble{position:absolute;left:var(--x,50%);bottom:calc(-1 * var(--s,20px) - 20px);
+    width:var(--s,20px);height:var(--s,20px);border-radius:50%;
+    /* glass body: bright spec top-left, tinted film, bright rim */
+    background:radial-gradient(circle at 32% 28%,
+      rgba(255,255,255,.95) 0 5%,
+      rgba(255,255,255,.26) 14%,
+      rgba(186,224,255,.10) 40%,
+      rgba(255,183,197,.16) 66%,
+      rgba(255,255,255,.42) 86%,
+      rgba(255,255,255,.08) 96%,
+      rgba(255,255,255,0) 100%);
+    box-shadow:
+      inset 0 0 calc(var(--s,20px) * .14) rgba(255,255,255,.45),
+      inset calc(var(--s,20px) * -.06) calc(var(--s,20px) * -.08)
+            calc(var(--s,20px) * .22) rgba(255,214,140,.35);
+    opacity:var(--o,.8);
+    /* base transform = the static reduced-motion composition (--y0 scatter);
+       the rise keyframes fully override it while animating */
+    transform:translate3d(0,var(--y0,55vh),0);
+    animation:rise var(--d,16s) linear infinite;
+    animation-delay:var(--delay,0s);
+    will-change:transform}
+
+  /* specular highlight dot */
+  .bubble::before{content:"";position:absolute;left:20%;top:14%;width:28%;height:20%;
+    border-radius:50%;transform:rotate(-25deg);
+    background:radial-gradient(circle,rgba(255,255,255,.95),rgba(255,255,255,0) 70%)}
+
+  /* iridescent sheen film, slowly cycling hue */
+  .bubble::after{content:"";position:absolute;inset:5%;border-radius:50%;
+    background:conic-gradient(from 210deg,
+      rgba(255,120,180,.20),rgba(255,214,140,.18),rgba(140,220,255,.18),
+      rgba(180,140,255,.16),rgba(255,120,180,.20));
+    mix-blend-mode:screen;opacity:.55;filter:hue-rotate(0deg);
+    animation:iri 9s linear infinite}
+  @keyframes iri{to{filter:hue-rotate(360deg)}}
+
+  @keyframes rise{
+    0%  {opacity:0;transform:translate3d(0,0,0) scale(.9)}
+    10% {opacity:var(--o,.8)}
+    50% {transform:translate3d(var(--sway,14px),-55vh,0) scale(1.04)}
+    90% {opacity:calc(var(--o,.8) * .5)}
+    100%{opacity:0;transform:translate3d(calc(var(--sway,14px) * -1),-115vh,0) scale(.96)}
+  }
+
+  /* tiny heart glint drifting inside some bubbles (original art's heart motif) */
+  .heart{position:absolute;left:50%;top:56%;line-height:1;
+    font-size:calc(var(--s,20px) * .34);color:#ff8fb3;
+    text-shadow:0 0 calc(var(--s,20px) * .14) rgba(255,120,170,.85);
+    transform:translate(-50%,-50%);
+    animation:heartpulse 3.2s ease-in-out infinite}
+  @keyframes heartpulse{
+    0%,100%{opacity:.5;transform:translate(-50%,-50%) scale(1)}
+    50%    {opacity:1;transform:translate(-50%,-50%) scale(1.18)}}
+
+  /* reduced motion: stop every animation, keep the FULL static composition
+     visible (bubbles scattered at their --y0 heights, hearts lit, backdrop
+     and rays rendered) — never a blank page */
+  @media (prefers-reduced-motion: reduce){
+    .sky,.rays,.bubble,.bubble::after,.heart{animation:none !important}
+  }
+
+  /* --- Banner text: ABOVE all decoration (matches celebrate.html) --- */
+  #banner{position:fixed;left:50%;top:38%;transform:translate(-50%,-50%);z-index:10;
+    color:#fff;text-align:center;font-size:clamp(22px,4.5vw,44px);font-weight:700;
+    text-shadow:0 2px 18px rgba(0,0,0,.7),0 0 34px rgba(255,214,140,.55);
+    padding:18px 34px;border-radius:16px;background:rgba(26,16,4,.55);
+    backdrop-filter:blur(6px);max-width:86vw;white-space:pre-wrap}
+  #banner .sub{display:block;margin-top:10px;font-size:clamp(13px,1.8vw,18px);font-weight:400;color:#ffd9a0}
+</style>
+</head>
+<body>
+
+<!-- Dynamic backdrop: drifting dusk gradient + slow light rays (pure CSS,
+     transform/opacity only). Reduced motion keeps both fully rendered. -->
+<div class="sky"></div>
+<div class="rays"></div>
+
+<!-- Pure-CSS bubble scene: 3 parallax depth layers, 38 bubbles. Per-bubble
+     custom props: --x horizontal start, --s size, --d rise duration,
+     --delay negative offset, --sway horizontal drift, --y0 static reduced-
+     motion height, --o peak opacity. Some bubbles carry a heart glint.
+     No JS, no art files, no external requests. -->
+<div class="layer l-far">
+  <div class="bubble" style="--x:6%;  --s:8px;  --d:24s; --delay:-3s;  --sway:6px;  --y0:22vh; --o:.45"></div>
+  <div class="bubble" style="--x:12%; --s:11px; --d:27s; --delay:-15s; --sway:8px;  --y0:64vh; --o:.5"></div>
+  <div class="bubble" style="--x:19%; --s:7px;  --d:22s; --delay:-9s;  --sway:5px;  --y0:38vh; --o:.4"></div>
+  <div class="bubble" style="--x:27%; --s:12px; --d:28s; --delay:-20s; --sway:9px;  --y0:78vh; --o:.5"></div>
+  <div class="bubble" style="--x:34%; --s:9px;  --d:23s; --delay:-6s;  --sway:7px;  --y0:14vh; --o:.45"></div>
+  <div class="bubble" style="--x:41%; --s:10px; --d:26s; --delay:-17s; --sway:6px;  --y0:52vh; --o:.5"></div>
+  <div class="bubble" style="--x:49%; --s:8px;  --d:24s; --delay:-11s; --sway:5px;  --y0:30vh; --o:.4"></div>
+  <div class="bubble" style="--x:57%; --s:12px; --d:27s; --delay:-23s; --sway:8px;  --y0:70vh; --o:.5"></div>
+  <div class="bubble" style="--x:65%; --s:9px;  --d:22s; --delay:-5s;  --sway:7px;  --y0:44vh; --o:.45"></div>
+  <div class="bubble" style="--x:72%; --s:11px; --d:26s; --delay:-18s; --sway:6px;  --y0:58vh; --o:.5"></div>
+  <div class="bubble" style="--x:80%; --s:8px;  --d:23s; --delay:-12s; --sway:5px;  --y0:26vh; --o:.4"></div>
+  <div class="bubble" style="--x:87%; --s:10px; --d:25s; --delay:-21s; --sway:7px;  --y0:74vh; --o:.5"></div>
+  <div class="bubble" style="--x:93%; --s:9px;  --d:24s; --delay:-8s;  --sway:6px;  --y0:36vh; --o:.45"></div>
+  <div class="bubble" style="--x:97%; --s:7px;  --d:22s; --delay:-14s; --sway:5px;  --y0:48vh; --o:.4"></div>
+</div>
+
+<div class="layer l-mid">
+  <div class="bubble" style="--x:4%;  --s:22px; --d:17s; --delay:-2s;  --sway:15px; --y0:20vh; --o:.7"></div>
+  <div class="bubble" style="--x:10%; --s:16px; --d:15s; --delay:-10s; --sway:12px; --y0:66vh; --o:.65"></div>
+  <div class="bubble" style="--x:16%; --s:28px; --d:19s; --delay:-14s; --sway:19px; --y0:34vh; --o:.75">
+    <span class="heart">♥</span></div>
+  <div class="bubble" style="--x:23%; --s:14px; --d:14s; --delay:-6s;  --sway:10px; --y0:80vh; --o:.6"></div>
+  <div class="bubble" style="--x:30%; --s:24px; --d:18s; --delay:-11s; --sway:16px; --y0:12vh; --o:.7"></div>
+  <div class="bubble" style="--x:37%; --s:18px; --d:16s; --delay:-4s;  --sway:13px; --y0:50vh; --o:.65"></div>
+  <div class="bubble" style="--x:44%; --s:32px; --d:20s; --delay:-16s; --sway:21px; --y0:72vh; --o:.75">
+    <span class="heart">♥</span></div>
+  <div class="bubble" style="--x:52%; --s:15px; --d:14s; --delay:-8s;  --sway:11px; --y0:28vh; --o:.6"></div>
+  <div class="bubble" style="--x:59%; --s:26px; --d:19s; --delay:-13s; --sway:18px; --y0:60vh; --o:.7"></div>
+  <div class="bubble" style="--x:66%; --s:20px; --d:16s; --delay:-5s;  --sway:14px; --y0:40vh; --o:.65"></div>
+  <div class="bubble" style="--x:73%; --s:30px; --d:20s; --delay:-19s; --sway:20px; --y0:16vh; --o:.75">
+    <span class="heart">♥</span></div>
+  <div class="bubble" style="--x:80%; --s:17px; --d:15s; --delay:-7s;  --sway:12px; --y0:76vh; --o:.6"></div>
+  <div class="bubble" style="--x:87%; --s:23px; --d:18s; --delay:-12s; --sway:16px; --y0:46vh; --o:.7"></div>
+  <div class="bubble" style="--x:94%; --s:19px; --d:16s; --delay:-3s;  --sway:13px; --y0:56vh; --o:.65"></div>
+</div>
+
+<div class="layer l-near">
+  <div class="bubble" style="--x:7%;  --s:48px; --d:13s; --delay:-2s;  --sway:26px; --y0:24vh; --o:.85"></div>
+  <div class="bubble" style="--x:21%; --s:38px; --d:12s; --delay:-9s;  --sway:22px; --y0:68vh; --o:.8"></div>
+  <div class="bubble" style="--x:35%; --s:64px; --d:14s; --delay:-6s;  --sway:30px; --y0:38vh; --o:.9">
+    <span class="heart">♥</span></div>
+  <div class="bubble" style="--x:50%; --s:34px; --d:11s; --delay:-11s; --sway:20px; --y0:82vh; --o:.8"></div>
+  <div class="bubble" style="--x:62%; --s:56px; --d:13s; --delay:-4s;  --sway:28px; --y0:14vh; --o:.85">
+    <span class="heart">♥</span></div>
+  <div class="bubble" style="--x:76%; --s:42px; --d:12s; --delay:-13s; --sway:24px; --y0:56vh; --o:.8"></div>
+  <div class="bubble" style="--x:88%; --s:70px; --d:15s; --delay:-8s;  --sway:32px; --y0:30vh; --o:.9">
+    <span class="heart">♥</span></div>
+  <div class="bubble" style="--x:95%; --s:36px; --d:11s; --delay:-5s;  --sway:21px; --y0:74vh; --o:.8"></div>
+  <div class="bubble" style="--x:14%; --s:52px; --d:14s; --delay:-10s; --sway:27px; --y0:46vh; --o:.85"></div>
+  <div class="bubble" style="--x:44%; --s:44px; --d:12s; --delay:-7s;  --sway:23px; --y0:8vh;  --o:.8"></div>
+</div>
+
+<div id="banner"></div>
+
+<script>
+// Params come from the URL fragment (#banner-text=...) because browsers drop
+// ?query strings on file:// URLs. A ?query is accepted too (http(s) usage).
+const raw = location.hash || location.search;
+const p = new URLSearchParams(raw.replace(/^[?#]/, ''));
+const text = p.get('banner-text') || p.get('banner_text') || 'Ready!';
+const sub = p.get('sub-text') || p.get('sub_text') || new Date().toLocaleString();
+document.getElementById('banner').innerHTML =
+  text.replace(/</g,'&lt;') + '<span class="sub">'+sub.replace(/</g,'&lt;')+'</span>';
+</script>
+</body>
+</html>

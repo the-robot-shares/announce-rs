@@ -3,6 +3,7 @@ use std::fs;
 use std::io::{BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ExitCode, Stdio};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 mod backgrounds;
@@ -10,13 +11,38 @@ mod config;
 mod doctor;
 mod mcp;
 
-/// Song library: `--song` resolves names/paths here.
-pub const SONG_LIBRARY: &str = "/Users/keithbrings/Work/Space/Noizu/media/suno-songs";
+/// Pop-open ding WAV, played (afplay, detached) every time a page opens.
+/// Embedded at build time (`assets/ding.wav`) — no sidecar install step.
+const DING_WAV_BYTES: &[u8] = include_bytes!("../assets/ding.wav");
 
 /// Stdin-capable streaming player used for voice PCM. afplay cannot read
 /// stdin, so streaming uses ffplay (raw PCM via pipe) with the buffered
 /// WAV + afplay path kept as fallback. No new crate dependency.
 const STREAM_PLAYER: &str = "ffplay";
+
+/// Theme pages embedded at build time (`assets/pages/`), so a fresh clone
+/// works without `~/Downloads/html-message-pages`. Each entry is
+/// (filename, text); files are written byte-identically to a per-process
+/// temp dir on first use. A page found in `~/Downloads/html-message-pages`
+/// still takes precedence, keeping a customized setup in charge.
+const EMBEDDED_PAGES: [(&str, &str); 7] = [
+    ("danger.html", include_str!("../assets/pages/danger.html")),
+    (
+        "celebrate.html",
+        include_str!("../assets/pages/celebrate.html"),
+    ),
+    ("bubbles.html", include_str!("../assets/pages/bubbles.html")),
+    (
+        "hourglass.html",
+        include_str!("../assets/pages/hourglass.html"),
+    ),
+    ("clock.html", include_str!("../assets/pages/clock.html")),
+    (
+        "split-flap.html",
+        include_str!("../assets/pages/split-flap.html"),
+    ),
+    ("melt.html", include_str!("../assets/pages/melt.html")),
+];
 
 /// ffplay args: hide its window/stats, read raw 24 kHz mono 16-bit PCM from
 /// stdin, at the given volume percent (ffplay `-volume`, 0-100).
@@ -43,8 +69,9 @@ fn player_args(volume_pct: u64) -> Vec<String> {
     .collect()
 }
 
-/// Known demo profiles: (canonical name, filename keywords searched in
-/// ~/Downloads/html-message-pages). `celebration` maps to keyword
+/// Known demo profiles: (canonical name, filename keywords searched in the
+/// profile dirs — the `~/Downloads/html-message-pages` override first, the
+/// embedded `assets/pages` copies second). `celebration` maps to keyword
 /// `celebrate` because that is how the backing file is actually named;
 /// every other profile's keyword is its own name (backing file `<name>.html`).
 const KNOWN_PROFILES: [(&str, [&str; 1]); 7] = [
@@ -56,9 +83,6 @@ const KNOWN_PROFILES: [(&str, [&str; 1]); 7] = [
     ("split-flap", ["split-flap"]),
     ("melt", ["melt"]),
 ];
-
-/// Pop-open ding WAV, played (afplay, detached) every time a page opens.
-const DING_WAV: &str = "/Users/keithbrings/Applications/announce/ding.wav";
 
 /// Resolved voice/audio settings for one announcement: CLI/MCP parameters
 /// layered over the config file (param > env > config > default).
@@ -137,12 +161,13 @@ pub struct RealEffects;
 
 impl Effects for RealEffects {
     fn page_url(&mut self, target: PageTarget, text: &str) -> Result<(String, String), String> {
+        let home = home_dir()?;
         match target {
             PageTarget::Celebrate { background } => {
-                let url = text_page_url(text, background)?;
+                let url = text_page_url_in(&home, text, background)?;
                 Ok((url.clone(), url))
             }
-            PageTarget::Profile { name } => profile_text_page_url(name, text),
+            PageTarget::Profile { name } => profile_text_page_url_in(&home, name, text),
         }
     }
     fn ding(&mut self, volume_pct: u64) {
@@ -298,7 +323,7 @@ fn main() -> ExitCode {
         }
     });
     let song_path = match song_spec.as_deref() {
-        Some(spec) => match resolve_song(spec) {
+        Some(spec) => match song_library_dir(&cfg).and_then(|lib| resolve_song(spec, &lib)) {
             Ok(p) => Some(p),
             Err(e) => {
                 eprintln!("announce: {e}");
@@ -357,6 +382,32 @@ fn main() -> ExitCode {
     }
 }
 
+/// The user's home directory ($HOME); nothing profile- or song-related can
+/// resolve without it.
+fn home_dir() -> Result<PathBuf, String> {
+    env::var("HOME")
+        .map(PathBuf::from)
+        .map_err(|_| "HOME not set; cannot locate profile pages".to_string())
+}
+
+/// Extract the embedded theme pages to a per-process temp dir once and
+/// return the dir. Files are written byte-identically from `EMBEDDED_PAGES`.
+fn embedded_pages_dir() -> Result<PathBuf, String> {
+    static DIR: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = env::temp_dir().join(format!("announce-pages-{}", std::process::id()));
+        fs::create_dir_all(&dir)
+            .map_err(|e| format!("cannot create page dir {}: {e}", dir.display()))?;
+        for (fname, html) in &EMBEDDED_PAGES {
+            let path = dir.join(fname);
+            fs::write(&path, html)
+                .map_err(|e| format!("cannot write page {}: {e}", path.display()))?;
+        }
+        Ok(dir)
+    })
+    .clone()
+}
+
 /// `announce profile [<name> [<version>]]` — resolve a profile and open its
 /// HTML file in the default browser as a file:// URL.
 fn run_profile(args: &[String], cfg: &config::Config) -> Result<String, String> {
@@ -382,8 +433,12 @@ fn run_profile(args: &[String], cfg: &config::Config) -> Result<String, String> 
 /// (same approach as `celebrate-ping`). Returns (url to open = the redirect
 /// page, url to report = the profile URL with its fragment, which is what
 /// the browser ends up showing).
-fn profile_text_page_url(name: &str, text: &str) -> Result<(String, String), String> {
-    let path = get_profile(name, None)?;
+fn profile_text_page_url_in(
+    home: &Path,
+    name: &str,
+    text: &str,
+) -> Result<(String, String), String> {
+    let path = get_profile_in(home, name, None)?;
     let target = format!("{}#banner-text={}", file_url(&path), percent_encode(text));
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -428,17 +483,29 @@ fn redirect_page(target: &str) -> String {
     )
 }
 
-/// Resolve a profile to its HTML file in ~/Downloads/html-message-pages.
+/// Resolve a profile to its HTML file: a match in
+/// `~/Downloads/html-message-pages` wins; otherwise the embedded
+/// `assets/pages` copy is used (extracted to a temp dir), so a fresh clone
+/// without that folder still resolves every profile.
 fn get_profile(name: &str, version: Option<&str>) -> Result<PathBuf, String> {
-    let dir = profile_dir()?;
-    resolve_profile(&dir, name, version)
+    get_profile_in(&home_dir()?, name, version)
 }
 
-fn profile_dir() -> Result<PathBuf, String> {
-    let home = env::var("HOME").map_err(|_| "HOME not set; cannot locate profiles".to_string())?;
-    Ok(Path::new(&home)
-        .join("Downloads")
-        .join("html-message-pages"))
+fn get_profile_in(home: &Path, name: &str, version: Option<&str>) -> Result<PathBuf, String> {
+    let embedded = embedded_pages_dir()?;
+    let mut last_err: Option<String> = None;
+    for dir in [profile_dir(home), embedded] {
+        match resolve_profile(&dir, name, version) {
+            Ok(p) => return Ok(p),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| format!("no profile page found for '{name}'")))
+}
+
+/// The user's Downloads override dir for profile pages.
+fn profile_dir(home: &Path) -> PathBuf {
+    home.join("Downloads").join("html-message-pages")
 }
 
 /// Resolve a profile name to an HTML file under `dir`.
@@ -613,10 +680,20 @@ fn state_file() -> PathBuf {
     env::temp_dir().join("announce-last-profile")
 }
 
-/// `announce --song <name-or-path>` — resolve a song in the library
-/// (`SONG_LIBRARY`) and start playing it with afplay in the background.
-fn resolve_song(name_or_path: &str) -> Result<PathBuf, String> {
-    resolve_song_in(Path::new(SONG_LIBRARY), name_or_path)
+/// `announce --song <name-or-path>` — resolve a song in the configured song
+/// library (config `song_library`, default `~/Music/announce-songs`) and
+/// start playing it with afplay in the background.
+fn resolve_song(spec: &str, lib: &Path) -> Result<PathBuf, String> {
+    resolve_song_in(lib, spec)
+}
+
+/// The configured song library dir (config `song_library`, `~` expanded,
+/// default `~/Music/announce-songs`). Needs $HOME.
+fn song_library_dir(cfg: &config::Config) -> Result<PathBuf, String> {
+    Ok(config::effective_song_library(
+        cfg.song_library.as_deref(),
+        &home_dir()?,
+    ))
 }
 
 /// Resolve `name_or_path` against song library `dir`.
@@ -629,13 +706,15 @@ fn resolve_song(name_or_path: &str) -> Result<PathBuf, String> {
 fn resolve_song_in(dir: &Path, name_or_path: &str) -> Result<PathBuf, String> {
     let candidate = Path::new(name_or_path);
     if candidate.is_absolute() {
-        let dir_can = dir
-            .canonicalize()
-            .map_err(|e| format!("song library {} not accessible: {e}", dir.display()))?;
         let file_can = candidate
             .canonicalize()
             .map_err(|_| format!("song not found: {name_or_path}"))?;
-        if !file_can.starts_with(&dir_can) {
+        // Containment is enforced only when the library dir itself resolves;
+        // with no library configured/present, an explicit existing .mp3 path
+        // still works.
+        if let Ok(dir_can) = dir.canonicalize()
+            && !file_can.starts_with(&dir_can)
+        {
             return Err(format!("song path must live under {}", dir.display()));
         }
         if !file_can.is_file() || !is_mp3(&file_can) {
@@ -724,15 +803,21 @@ fn play_song_background(path: &Path, volume_pct: u64) {
     }
 }
 
-/// Best-effort pop-open ding: play `DING_WAV` with afplay, detached, and
-/// record its PID in the playback registry exactly like the song/TTS players
-/// so `announce stop` can end it. NEVER fails the announce — spawn or
-/// registry errors are logged to stderr only.
+/// Best-effort pop-open ding: write the embedded `ding.wav` to a temp file
+/// and play it with afplay, detached, recording its PID in the playback
+/// registry exactly like the song/TTS players so `announce stop` can end it.
+/// NEVER fails the announce — write, spawn or registry errors are logged to
+/// stderr only.
 fn play_ding(volume_pct: u64) {
+    let path = env::temp_dir().join("announce-ding.wav");
+    if let Err(e) = fs::write(&path, DING_WAV_BYTES) {
+        eprintln!("ding: cannot write {} (ignored): {e}", path.display());
+        return;
+    }
     let child = std::process::Command::new("afplay")
         .arg("-v")
         .arg(volume_scale(volume_pct))
-        .arg(DING_WAV)
+        .arg(&path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -740,7 +825,7 @@ fn play_ding(volume_pct: u64) {
     match child {
         Ok(c) => {
             record_pid(&pid_file(), c.id(), "afplay");
-            eprintln!("ding: playing {} (afplay pid {})", DING_WAV, c.id());
+            eprintln!("ding: playing {} (afplay pid {})", path.display(), c.id());
         }
         Err(e) => eprintln!("ding: failed to start afplay (ignored): {e}"),
     }
@@ -1010,9 +1095,11 @@ fn parse_flags(args: &[String]) -> Result<ParsedFlags, String> {
 }
 
 /// Temp copy of the celebration page with `text` (and optionally the CSS of
-/// an animated `background`) injected; returns its file:// URL.
-fn text_page_url(text: &str, background: Option<&str>) -> Result<String, String> {
-    let src = celebrate_path()?;
+/// an animated `background`) injected; returns its file:// URL. The base
+/// page is `celebrate.html` from `home`'s Downloads override dir when
+/// present, else the embedded copy.
+fn text_page_url_in(home: &Path, text: &str, background: Option<&str>) -> Result<String, String> {
+    let src = celebrate_path_in(home)?;
     let html = fs::read_to_string(&src)
         .map_err(|e| format!("cannot read celebrate page {}: {e}", src.display()))?;
     let patched = inject_text(&html, text);
@@ -1481,7 +1568,8 @@ fn file_url(path: &Path) -> String {
 }
 
 /// Bare `announce` (no arguments): open the celebration page
-/// ~/Downloads/html-message-pages/celebrate.html in the default browser.
+/// (Downloads override `celebrate.html`, else the embedded copy) in the
+/// default browser.
 fn celebrate_url() -> Result<String, String> {
     let path = celebrate_path()?;
     if !path.is_file() {
@@ -1490,14 +1578,18 @@ fn celebrate_url() -> Result<String, String> {
     Ok(file_url(&path))
 }
 
-/// Path to the celebration page in ~/Downloads/html-message-pages.
+/// Path to the celebration page: `~/Downloads/html-message-pages/celebrate.html`
+/// when present, else the embedded copy extracted to the temp dir.
 fn celebrate_path() -> Result<PathBuf, String> {
-    let home =
-        env::var("HOME").map_err(|_| "HOME not set; cannot locate celebrate page".to_string())?;
-    Ok(Path::new(&home)
-        .join("Downloads")
-        .join("html-message-pages")
-        .join("celebrate.html"))
+    celebrate_path_in(&home_dir()?)
+}
+
+fn celebrate_path_in(home: &Path) -> Result<PathBuf, String> {
+    let override_path = profile_dir(home).join("celebrate.html");
+    if override_path.is_file() {
+        return Ok(override_path);
+    }
+    Ok(embedded_pages_dir()?.join("celebrate.html"))
 }
 
 /// `announce config` — interactive terminal menu (TTY) or print the current
@@ -1614,12 +1706,20 @@ fn config_menu() -> ExitCode {
             "  3) song:              {}",
             cfg.song.as_deref().unwrap_or("(none)")
         );
-        println!("  4) ding:              {}", cfg.ding);
-        println!("  5) speech_volume:     {}", cfg.speech_volume);
-        println!("  6) song_volume:       {}", cfg.song_volume);
-        println!("  7) ding_volume:       {}", cfg.ding_volume);
-        println!("  8) speech_timeout_secs: {}", cfg.speech_timeout_secs);
-        println!("  9) sample the current voice");
+        println!(
+            "  4) song_library:      {}",
+            config::effective_song_library(
+                cfg.song_library.as_deref(),
+                &home_dir().unwrap_or_default()
+            )
+            .display()
+        );
+        println!("  5) ding:              {}", cfg.ding);
+        println!("  6) speech_volume:     {}", cfg.speech_volume);
+        println!("  7) song_volume:       {}", cfg.song_volume);
+        println!("  8) ding_volume:       {}", cfg.ding_volume);
+        println!("  9) speech_timeout_secs: {}", cfg.speech_timeout_secs);
+        println!("  10) sample the current voice");
         println!("  s) save");
         println!("  q) quit");
         let Some(choice) = prompt_line("choice> ") else {
@@ -1647,17 +1747,20 @@ fn config_menu() -> ExitCode {
                     _ => {}
                 }
             }
-            "2" | "3" | "5" | "6" | "7" | "8" => {
+            "2" | "3" | "4" | "6" | "7" | "8" | "9" => {
                 let key = match choice.as_str() {
                     "2" => "model",
                     "3" => "song",
-                    "5" => "speech_volume",
-                    "6" => "song_volume",
-                    "7" => "ding_volume",
+                    "4" => "song_library",
+                    "6" => "speech_volume",
+                    "7" => "song_volume",
+                    "8" => "ding_volume",
                     _ => "speech_timeout_secs",
                 };
                 let hint = if key == "song" {
                     " (blank clears; name resolved in the song library)"
+                } else if key == "song_library" {
+                    " (blank clears; ~ paths allowed; where song names resolve)"
                 } else if key == "model" {
                     " (blank = default)"
                 } else {
@@ -1669,14 +1772,14 @@ fn config_menu() -> ExitCode {
                     eprintln!("announce: {e}");
                 }
             }
-            "4" => {
+            "5" => {
                 if let Some(v) = prompt_line("ding true/false> ")
                     && let Err(e) = cfg.apply("ding", &v)
                 {
                     eprintln!("announce: {e}");
                 }
             }
-            "9" => {
+            "10" => {
                 // Live preview: fetch the sample sentence for the current
                 // voice and play it through the real effects.
                 let opts = AnnounceOpts::resolve(true, cfg.voice.as_deref(), &cfg);
@@ -2429,5 +2532,172 @@ mod profile_text_tests {
         );
         assert!(html.contains("\\u003c/script>"));
         assert!(html.contains("location.replace("));
+    }
+}
+
+#[cfg(test)]
+mod portability_tests {
+    use super::*;
+
+    /// Fresh temp HOME with NO Downloads dir: every known profile resolves
+    /// from the embedded pages and the generated text page builds from the
+    /// embedded celebration page. No browser, audio, network or real HOME.
+    fn fresh_home(tag: &str) -> PathBuf {
+        let home = env::temp_dir().join(format!("announce-home-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    /// Minimal percent-decode for a file:// URL produced by `file_url`.
+    fn url_path(url: &str) -> PathBuf {
+        let rest = url.strip_prefix("file://").expect("file url");
+        let bytes = rest.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                out.push(u8::from_str_radix(&rest[i + 1..i + 3], 16).expect("percent escape"));
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        PathBuf::from(String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn embedded_pages_resolve_all_profiles_with_fresh_home() {
+        let home = fresh_home("profiles");
+        assert!(
+            !profile_dir(&home).exists(),
+            "test home must have no Downloads"
+        );
+        for (name, _) in &KNOWN_PROFILES {
+            let path = get_profile_in(&home, name, None).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(path.is_file(), "{name}: resolved path missing: {path:?}");
+            let html = fs::read_to_string(&path).unwrap();
+            // every page parses its text from the #banner-text fragment
+            assert!(
+                html.contains("p.get('banner-text') || p.get('banner_text')"),
+                "{name}: banner-text script block missing"
+            );
+        }
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn downloads_override_wins_over_embedded() {
+        let home = fresh_home("override");
+        let dir = profile_dir(&home);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("danger.html"), "<html>OVERRIDE-MARKER</html>").unwrap();
+        let path = get_profile_in(&home, "danger", None).unwrap();
+        assert!(path.starts_with(&dir), "override dir must win: {path:?}");
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("OVERRIDE-MARKER"),
+            "resolved the embedded copy instead of the Downloads override"
+        );
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn text_page_builds_from_embedded_celebrate_without_downloads() {
+        let home = fresh_home("textpage");
+        assert!(!profile_dir(&home).exists());
+        // the celebration base resolves to the embedded copy
+        let base = celebrate_path_in(&home).unwrap();
+        assert!(base.is_file(), "embedded celebrate page missing: {base:?}");
+        assert!(
+            base.starts_with(env::temp_dir()),
+            "base must be the temp copy"
+        );
+        // the generated text page is written and carries the injected text
+        let url = text_page_url_in(&home, "PORTABLE-HELLO", None).unwrap();
+        let path = url_path(&url);
+        assert!(path.is_file(), "generated page missing: {path:?}");
+        let html = fs::read_to_string(&path).unwrap();
+        assert!(
+            html.contains("PORTABLE-HELLO"),
+            "text not injected into generated page"
+        );
+        assert!(
+            html.contains("p.get('banner-text')"),
+            "generated page lost the celebration text contract"
+        );
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn missing_song_library_clear_error_for_names_absolute_paths_still_work() {
+        let missing = env::temp_dir().join(format!("announce-no-lib-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&missing);
+        // name lookup without a library: clear error, not a panic
+        let err = resolve_song_in(&missing, "some-song").unwrap_err();
+        assert!(
+            err.contains("cannot read song library")
+                && err.contains(&missing.display().to_string()),
+            "{err}"
+        );
+        // an explicit existing .mp3 path still resolves with no library
+        let dir = env::temp_dir().join(format!("announce-libless-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let abs = dir.join("somewhere.mp3");
+        fs::write(&abs, b"id3").unwrap();
+        assert_eq!(
+            resolve_song_in(&missing, abs.to_str().unwrap()).unwrap(),
+            abs.canonicalize().unwrap()
+        );
+        // but a missing path still fails clearly
+        assert!(resolve_song_in(&missing, "/no/such/song.mp3").is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn each_embedded_page_carries_the_banner_text_script_block() {
+        // The copies in assets/pages must keep the pages' text contract:
+        // every page parses #banner-text from the URL fragment (the exact
+        // script block shipped in the author's ~/Downloads set).
+        for (fname, html) in &EMBEDDED_PAGES {
+            assert!(
+                html.contains("p.get('banner-text') || p.get('banner_text')"),
+                "{fname}: banner-text script block missing or altered"
+            );
+        }
+    }
+
+    #[test]
+    fn no_tracked_file_contains_a_personal_absolute_path() {
+        // Built from parts so this source file itself stays free of the
+        // literal this test exists to reject.
+        let needle = concat!("/", "Users", "/");
+        let out = std::process::Command::new("git")
+            .args(["-C", env!("CARGO_MANIFEST_DIR"), "ls-files", "-z"])
+            .output()
+            .expect("git ls-files");
+        assert!(out.status.success(), "git ls-files failed");
+        let mut offenders = Vec::new();
+        for f in out.stdout.split(|b| *b == 0) {
+            if f.is_empty() {
+                continue;
+            }
+            let path =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join(String::from_utf8_lossy(f).as_ref());
+            let Ok(bytes) = fs::read(&path) else {
+                continue; // unreadable (e.g. submodule gitlink) — skip
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            if text.contains(needle) {
+                offenders.push(String::from_utf8_lossy(f).into_owned());
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "tracked files contain a personal absolute home path: {offenders:?}"
+        );
     }
 }

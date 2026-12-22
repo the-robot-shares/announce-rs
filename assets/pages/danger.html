@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>🔥 ALERT</title>
+<style>
+  html,body{margin:0;height:100%;background:#140505;overflow:hidden;font-family:-apple-system,'Segoe UI',sans-serif}
+  /* pulsing alarm vignette */
+  body::after{content:"";position:fixed;inset:0;pointer-events:none;z-index:5;
+    box-shadow:inset 0 0 160px 40px rgba(255,40,20,.55);animation:alarm 1s ease-in-out infinite}
+  @keyframes alarm{0%,100%{opacity:.25}50%{opacity:1}}
+  #banner{position:fixed;left:50%;top:38%;transform:translate(-50%,-50%);z-index:10;
+    color:#fff;text-align:center;font-size:clamp(22px,4.5vw,44px);font-weight:800;letter-spacing:.02em;
+    text-shadow:0 2px 14px rgba(0,0,0,.8),0 0 30px rgba(255,70,30,.85);
+    padding:18px 34px;border-radius:16px;background:rgba(40,6,6,.62);border:2px solid rgba(255,80,40,.75);
+    backdrop-filter:blur(6px);max-width:86vw;white-space:pre-wrap;animation:shake 2.4s ease-in-out infinite}
+  @keyframes shake{0%,92%,100%{transform:translate(-50%,-50%)}94%{transform:translate(calc(-50% - 5px),-50%)}
+    96%{transform:translate(calc(-50% + 5px),-50%)}98%{transform:translate(calc(-50% - 3px),-50%)}}
+  #banner .sub{display:block;margin-top:10px;font-size:clamp(13px,1.8vw,18px);font-weight:400;color:#ffb4a0}
+</style>
+</head>
+<body>
+<div id="banner"></div>
+<canvas id="fx"></canvas>
+<script>
+// Same fragment params as celebrate.html: #banner-text=...&sub-text=...
+const raw = location.hash || location.search;
+const p = new URLSearchParams(raw.replace(/^[?#]/, ''));
+const text = p.get('banner-text') || p.get('banner_text') || 'ALERT';
+const sub = p.get('sub-text') || p.get('sub_text') || new Date().toLocaleString();
+document.getElementById('banner').innerHTML =
+  '🔥 ' + text.replace(/</g,'&lt;') + ' 🔥<span class="sub">' + sub.replace(/</g,'&lt;') + '</span>';
+
+const c=document.getElementById('fx'),x=c.getContext('2d');
+let W,H;function rs(){W=c.width=innerWidth;H=c.height=innerHeight}rs();addEventListener('resize',rs);
+const R=(a,b)=>a+Math.random()*(b-a);
+// flame/ember particles rise from the bottom edge, shrink and cool from white-yellow to deep red
+class Flame{constructor(){this.x=R(0,W);this.y=H+10;this.vx=R(-.6,.6);this.vy=-R(1.6,5.2);
+  this.r=R(14,46);this.life=1;this.d=R(.006,.017)}
+ step(){this.x+=this.vx+Math.sin(this.y/38)*.7;this.y+=this.vy;this.r*=.992;this.life-=this.d;return this.life>0&&this.r>1.5}}
+class Ember{constructor(){this.x=R(0,W);this.y=H;this.vx=R(-1.2,1.2);this.vy=-R(2.5,7);this.life=1}
+ step(){this.x+=this.vx;this.y+=this.vy;this.vy+=.012;this.life-=.007;return this.life>0}}
+let flames=[],embers=[],last=0;
+function frame(t){requestAnimationFrame(frame);if(t-last<16)return;last=t;
+ x.globalCompositeOperation='source-over';x.fillStyle='rgba(20,5,5,.22)';x.fillRect(0,0,W,H);
+ x.globalCompositeOperation='lighter';
+ for(let i=0;i<6;i++)flames.push(new Flame());
+ if(Math.random()<.5)embers.push(new Ember());
+ flames=flames.filter(f=>{f.step();
+   const g=x.createRadialGradient(f.x,f.y,0,f.x,f.y,f.r);
+   const l=f.life;
+   g.addColorStop(0,`rgba(255,${(200*l+40)|0},${(60*l)|0},${.5*l+.1})`);
+   g.addColorStop(1,'rgba(160,10,0,0)');
+   x.fillStyle=g;x.beginPath();x.arc(f.x,f.y,f.r,0,7);x.fill();return f.life>0&&f.r>1.5});
+ embers=embers.filter(e=>{e.step();x.globalAlpha=Math.max(e.life,0);x.fillStyle='#ffb347';
+   x.beginPath();x.arc(e.x,e.y,1.8,0,7);x.fill();x.globalAlpha=1;return e.life>0})}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

@@ -39,7 +39,7 @@ fn tool_definition() -> Value {
                 },
                 "song": {
                     "type": "string",
-                    "description": "Background song: name (substring match in the song library) or absolute .mp3 path inside the library. Overrides the config song. An invalid song fails the call before any page opens."
+                    "description": "Background song: name (substring match in the configured song library) or absolute .mp3 path (must live under the library when it is configured; always accepted when it is missing). Overrides the config song. An invalid song fails the call before any page opens."
                 },
                 "background": {
                     "type": "string",
@@ -242,7 +242,8 @@ fn handle_announce_call(params: Option<&Value>) -> Result<Value, (i64, String)> 
     };
     let song_spec = song_param.map(str::to_string).or_else(|| cfg.song.clone());
     let song_path = match song_spec.as_deref() {
-        Some(s) => match crate::resolve_song(s) {
+        Some(s) => match crate::song_library_dir(&cfg).and_then(|lib| crate::resolve_song(s, &lib))
+        {
             Ok(p) => Some(p),
             Err(e) => return Ok(tool_error(e)),
         },

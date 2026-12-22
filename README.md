@@ -1,7 +1,21 @@
 # announce-rs
 
 MCP server that pops a themed announcement page in the browser — with an
-optional TTS voice and a ding on every open.
+optional TTS voice and a ding on every open. Portable: all theme pages and
+the ding sound ship in the repo; no personal paths, no sidecar installs.
+
+## Requirements
+
+- **macOS** — playback uses `afplay` and page opens use `open`.
+- **Rust** (cargo) to build.
+- **ffmpeg/ffplay** on your PATH for streamed speech (the `danger` profile
+  streams voice live; everything else buffers via `afplay`).
+- Your **own Alibaba Cloud (DashScope) API key** for speech:
+  `QWEN_API_KEY` or `DASHSCOPE_API_KEY`. **Speech sends your message text to
+  Alibaba Cloud's DashScope TTS endpoint** to be converted to audio — don't
+  announce anything you wouldn't send there.
+- Optional background songs: .mp3 files in a song library directory
+  (default `~/Music/announce-songs`, configurable — see Config).
 
 ## Tools
 
@@ -28,7 +42,10 @@ opens at once and streams the speech when ready.
 ## Profiles
 
 `danger`, `celebration` (fireworks), `bubbles`, `hourglass`, `clock`,
-`split-flap`, `melt` — full HTML pages in `~/Downloads/html-message-pages/`.
+`split-flap`, `melt` — full HTML pages embedded in the binary from
+`assets/pages/`, so a fresh clone works out of the box. If a page of the
+same name exists in `~/Downloads/html-message-pages/`, that file wins —
+drop customized pages there to override the built-ins.
 All theme pages are **fully rendered** (pure CSS/SVG, no raster art) and share
 one byte-identical text contract: announce opens a redirect carrying
 `#banner-text=<text>` (macOS `open` drops query strings on file:// URLs) and
@@ -37,14 +54,18 @@ byte-identical across pages when theming new ones.
 
 ## Sound
 
-No in-page audio (autoplay policy). `ding.wav` plays via `afplay` on every
-page open (best-effort, never fails the announce); its PID is registered in
+No in-page audio (autoplay policy). `ding.wav` is embedded from
+`assets/ding.wav` and plays via `afplay` on every page open (best-effort,
+never fails the announce); its PID is registered in
 `$TMPDIR/announce-playback.pids` so `stop` can kill it.
 
 ## Build & install
 
 ```
+git clone <this-repo> announce-rs
+cd announce-rs
 cargo build --release
+mkdir -p ~/Applications/announce
 rm -f ~/Applications/announce/announce
 cp target/release/announce ~/Applications/announce/announce
 codesign --force --sign - ~/Applications/announce/announce
@@ -53,26 +74,34 @@ codesign --force --sign - ~/Applications/announce/announce
 The `rm` before `cp` matters: an in-place overwrite of the running binary
 leaves a stale code signature and macOS SIGKILLs (exit 137) the next launch.
 
-Install the ding sidecar once: `ding.wav` lives at
-`~/Applications/announce/ding.wav` (see `assets/ding.wav` in this repo).
-
 ## Config
 
 `~/.config/announce/config.json` (override the location with the
-`ANNOUNCE_CONFIG` env var):
+`ANNOUNCE_CONFIG` env var). The file is **strict JSON** — no comments:
 
 ```json
 {
-  "voice": "Cherry",             // TTS voice id (default: Cherry)
-  "model": "qwen3-omni-flash",   // TTS model
-  "song": null,                  // default background music (song library stem); applies only to announcements with text — never stop, doctor or config
-  "ding": true,                  // play the ding on page open
-  "speech_volume": 100,          // 0-100
-  "song_volume": 100,            // 0-100
-  "ding_volume": 100,            // 0-100
-  "speech_timeout_secs": 120     // per-request TTS fetch timeout
+  "voice": "Cherry",
+  "model": "qwen3-omni-flash",
+  "song": null,
+  "song_library": "~/Music/announce-songs",
+  "ding": true,
+  "speech_volume": 100,
+  "song_volume": 100,
+  "ding_volume": 100,
+  "speech_timeout_secs": 120
 }
 ```
+
+- `voice` — TTS voice id (default: `Cherry`).
+- `model` — TTS model.
+- `song` — default background music (song library stem); applies only to
+  announcements with text — never `stop`, `doctor` or `config`.
+- `song_library` — directory `song`/`--song` names resolve against (`~` is
+  expanded); default `~/Music/announce-songs`. Explicit absolute .mp3 paths
+  work even without a library.
+- `speech_volume`, `song_volume`, `ding_volume` — 0-100.
+- `speech_timeout_secs` — per-request TTS fetch timeout.
 
 A missing file or key means the default; malformed JSON or an out-of-range
 value is a clear error naming the file and key. Unknown keys are preserved
@@ -87,10 +116,10 @@ announce profile bubbles     # pop a themed page (ding included)
 announce "hello there"       # celebration page with speech text
 announce --voice-id Cherry --voice "done"   # per-call voice (does not turn speech on by itself)
 announce stop                # kill playback
-announce config              # interactive numbered menu (lists settings; 9 previews the selected voice)
+announce config              # interactive numbered menu (10 previews the selected voice)
 announce config show         # print the effective config
 announce config path         # print the config file path
-announce config set key value   # e.g. config set song_volume 40, config set song ""
+announce config set key value   # e.g. config set song_volume 40, config set song_library "~/my-songs"
 ```
 
 Without a TTY, bare `announce config` prints the current config and exits.
@@ -98,9 +127,17 @@ Writes are atomic (temp file + rename) and preserve unknown keys.
 
 ## MCP registration
 
+From the repo directory (your shell expands `$PWD` before claude sees it):
+
 ```
-claude mcp add announce -s local -- /Users/keithbrings/Applications/announce/announce mcp
+claude mcp add announce -s local -- "$PWD/target/release/announce" mcp
 ```
+
+Or point at the installed copy's absolute path, e.g.
+`claude mcp add announce -s local -- ~/Applications/announce/announce mcp`
+(expanded by your shell; substitute your actual home path if yours does not).
+
+Check the setup any time with `announce doctor` (never prints key values).
 
 The running MCP server holds the old binary until restarted; the CLI picks up
 rebuilds immediately.

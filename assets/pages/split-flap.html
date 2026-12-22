@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<!--
+  ============================================================================
+  CONTRACT — themed announce page (template: bubbles.html)
+  ============================================================================
+  This page is opened by the announce tooling via a generated redirect page
+  carrying the message in the URL FRAGMENT:
+      split-flap.html#banner-text=<text>
+  (macOS `open` drops ?query strings on file:// URLs — only the fragment
+  survives. A ?query is accepted too for http(s) usage.)
+
+  WHERE THE TEXT JS LIVES: the LAST <script> block at the bottom. It reads
+  location.hash, parses banner-text / banner_text (fallback 'Ready!') and
+  sub-text / sub_text (fallback: current timestamp), then renders into
+  #banner. THAT LOGIC IS THE CONTRACT — keep it verbatim when theming.
+
+  WHAT TO SWAP PER THEME (everything else stays):
+    1. <title>
+    2. The theme scene — this page is now FULLY RENDERED: the entire scene
+       (animated steel-blue backdrop wash, drifting scan-glow, and a
+       split-flap departure board — dark steel cabinet with rounded corner
+       screws, a 6x12 grid of mid-seam tiles with per-tile vignette, live
+       staggered flap-snap loops cycling glyphs, one hero tile swung open)
+       is dynamic CSS + a tiny DOM-building loop. There is NO art file and
+       no file reference anywhere — the theme swap is pure CSS.
+    3. The CSS motion layer (backdrop drift, scan-glow sweep, tile glyph
+       cycle, flap leaf snap) — pure CSS animation only, no JS-driven
+       animation, no external requests.
+    4. #banner text-shadow / background tints to match the scene palette.
+
+  REDUCED MOTION: prefers-reduced-motion: reduce stops every animation but
+  the scene still RENDERS as a fully visible static composition (the board
+  stands with its glyphs shown on the layer-1 face, the hero tile hangs
+  open, backdrop and scan-glow rendered) — never a blank page.
+
+  Self-contained single file. Zero external requests.
+  ============================================================================
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>🚉 Split-Flap</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#0b111a;
+    font-family:-apple-system,'Segoe UI',sans-serif}
+
+  /* ================= Dynamic backdrop: steel-blue gradient wash ========= */
+  .sky{position:fixed;inset:-20%;z-index:0;
+    background:
+      radial-gradient(60% 50% at 28% 22%, rgba(96,140,190,.34), transparent 70%),
+      radial-gradient(50% 45% at 74% 64%, rgba(70,110,160,.26), transparent 70%),
+      radial-gradient(46% 40% at 50% 88%, rgba(120,170,220,.18), transparent 70%),
+      linear-gradient(180deg,#0b111a 0%,#16202e 48%,#0d141d 100%);
+    animation:drift 26s ease-in-out infinite alternate;will-change:transform}
+  @keyframes drift{
+    from{transform:translate3d(-2%,-1%,0) scale(1.02)}
+    to  {transform:translate3d(2%,1.5%,0)  scale(1.06)}}
+
+  /* --- Faint drifting scan-glow (cold light sweeping the hall) --- */
+  .scan{position:fixed;inset:-30%;z-index:1;pointer-events:none;opacity:.55;
+    background:
+      radial-gradient(42% 30% at 24% 40%, rgba(120,170,220,.16), transparent 70%),
+      radial-gradient(36% 26% at 78% 62%, rgba(90,140,200,.13), transparent 70%);
+    animation:scan 30s ease-in-out infinite alternate;will-change:transform}
+  @keyframes scan{
+    from{transform:translate3d(-4%,2%,0)}
+    to  {transform:translate3d(4%,-3%,0)}}
+
+  /* ================= Split-flap display board ============================ */
+  #stage{position:fixed;inset:0;z-index:2;pointer-events:none;
+    display:flex;align-items:center;justify-content:center;perspective:1200px}
+  #board{position:relative;
+    padding:clamp(16px,2.6vw,28px) clamp(20px,3.2vw,36px);border-radius:18px;
+    background:linear-gradient(180deg,#39424e,#232a33 55%,#1a2027);
+    box-shadow:0 24px 60px rgba(0,0,0,.6),
+      inset 0 1px 0 rgba(255,255,255,.14), inset 0 -2px 8px rgba(0,0,0,.5);
+    display:grid;grid-template-columns:repeat(12,clamp(30px,5vw,56px));
+    gap:clamp(4px,.7vw,8px);transform:rotateX(5deg)}
+
+  /* rounded corner screws on the steel cabinet */
+  .screw{position:absolute;width:10px;height:10px;border-radius:50%;
+    background:radial-gradient(circle at 35% 30%,#7d8794,#3a424d 60%,#22282f);
+    box-shadow:inset 0 0 2px rgba(0,0,0,.8),0 1px 2px rgba(0,0,0,.6)}
+  .screw::before{content:"";position:absolute;left:15%;right:15%;
+    top:calc(50% - 1px);height:2px;border-radius:1px;
+    background:rgba(0,0,0,.65);transform:rotate(35deg)}
+  .screw.tl{top:6px;left:6px}   .screw.tr{top:6px;right:6px}
+  .screw.bl{bottom:6px;left:6px}.screw.br{bottom:6px;right:6px}
+
+  /* --- one split-flap tile: dark face, horizontal mid-seam, vignette --- */
+  .tile{position:relative;height:clamp(40px,6.6vw,74px);border-radius:6px;
+    perspective:420px;overflow:hidden;
+    background:linear-gradient(180deg,
+      #141a23 0%,#10151d 48.4%,#3a4250 49.2%,#2c343f 50.8%,
+      #121822 51.6%,#0d1219 100%);
+    box-shadow:inset 0 0 12px rgba(0,0,0,.75), inset 0 1px 0 rgba(255,255,255,.07)}
+
+  /* glyph layers: 3 stacked <i> per tile, each visible one third of the
+     loop — the tile cycles glyphs while its leaf flips. Layer 1 is the
+     static (reduced-motion) face. */
+  .tile i{position:absolute;inset:0;display:flex;align-items:center;
+    justify-content:center;opacity:0;
+    font:700 clamp(18px,3vw,34px)/1 'Courier New',monospace;color:#dfe9f5;
+    text-shadow:0 0 6px rgba(160,200,240,.35),0 1px 2px rgba(0,0,0,.8);
+    animation:gly var(--d,12s) linear infinite;animation-delay:var(--delay,0s)}
+  .tile i:nth-child(1){opacity:1}
+  .tile i:nth-child(2){animation-delay:calc(var(--delay,0s) + var(--d,12s) / 3)}
+  .tile i:nth-child(3){animation-delay:calc(var(--delay,0s) + var(--d,12s) * 2 / 3)}
+  @keyframes gly{0%,31%{opacity:1}34%,97%{opacity:0}100%{opacity:1}}
+
+  /* the flap leaf: a steel card sweeping over the mid-seam — fast flip,
+     long pause (snap timing). One flip per tile loop, staggered by --delay;
+     per-tile --d keeps only a handful of tiles active at once. */
+  .tile::before{content:"";position:absolute;inset:0;border-radius:6px;z-index:2;
+    background:linear-gradient(180deg,#454f5e,#2c343f 60%,#3d4754);
+    box-shadow:inset 0 0 0 1px rgba(255,255,255,.06);
+    opacity:0;transform-origin:50% 50%;transform:rotateX(88deg);
+    animation:snap var(--d,12s) linear infinite;animation-delay:var(--delay,0s);
+    will-change:transform}
+  @keyframes snap{
+    0%   {opacity:1;transform:rotateX(88deg)}
+    2.6% {opacity:1;transform:rotateX(-88deg)}
+    3%,100%{opacity:0;transform:rotateX(-88deg)}}
+
+  /* hero tile hanging swung-open (static motif nod to the original art) */
+  .tile.open{overflow:visible;z-index:3;
+    background:linear-gradient(180deg,#05070a 0 49%,#000 49% 51%,#05070a 51% 100%)}
+  .tile.open i{opacity:0 !important;animation:none !important}
+  .tile.open::before{content:"";position:absolute;left:4%;right:4%;top:2%;
+    height:96%;border-radius:6px;opacity:1;z-index:2;
+    transform-origin:50% 100%;transform:rotateX(150deg);animation:none;
+    background:linear-gradient(180deg,#4c5766,#333c48 55%,#48525f);
+    box-shadow:0 10px 18px rgba(0,0,0,.55), inset 0 0 0 1px rgba(255,255,255,.08)}
+
+  /* reduced motion: stop every animation, keep the FULL static composition
+     visible — board standing with glyphs shown (layer-1 face), hero tile
+     hung open, backdrop and scan-glow rendered. Never a blank page. */
+  @media (prefers-reduced-motion: reduce){
+    .sky,.scan,.tile i,.tile:not(.open)::before{animation:none !important}
+  }
+
+  /* --- Banner text: ABOVE all decoration (matches celebrate.html) --- */
+  #banner{position:fixed;left:50%;top:38%;transform:translate(-50%,-50%);z-index:10;
+    color:#fff;text-align:center;font-size:clamp(22px,4.5vw,44px);font-weight:700;
+    text-shadow:0 2px 18px rgba(0,0,0,.75),0 0 34px rgba(140,185,235,.5);
+    padding:18px 34px;border-radius:16px;background:rgba(8,14,22,.55);
+    backdrop-filter:blur(6px);max-width:86vw;white-space:pre-wrap}
+  #banner .sub{display:block;margin-top:10px;font-size:clamp(13px,1.8vw,18px);font-weight:400;color:#aecdee}
+</style>
+</head>
+<body>
+
+<!-- Dynamic backdrop: steel-blue wash + drifting scan-glow (pure CSS,
+     transform/opacity only). Reduced motion keeps both fully rendered. -->
+<div class="sky"></div>
+<div class="scan"></div>
+
+<!-- Fully rendered split-flap scene: steel cabinet, corner screws, 6x12
+     tile grid. Tiles are built by the tiny scene-builder script below (the
+     contract script stays separate and verbatim). Flap motion is pure CSS:
+     staggered leaf-snap loops + glyph cycling. One hero tile hangs open. -->
+<div id="stage">
+  <div id="board">
+    <div class="screw tl"></div><div class="screw tr"></div>
+    <div class="screw bl"></div><div class="screw br"></div>
+  </div>
+</div>
+
+<!-- Scene builder (non-contract): constructs the 6x12 tile grid with
+     staggered loop durations/negative delays and glyph sets. No animation
+     logic here — all motion lives in the CSS above. -->
+<script>
+(function(){
+  const board = document.getElementById('board');
+  const GLYPHS = 'ABCDEFGHKLMNPRSTUVWXYZ0123456789+-*#%@';
+  let seed = 42;
+  const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+  for (let r = 0; r < 6; r++) for (let c = 0; c < 12; c++) {
+    const t = document.createElement('div');
+    t.className = 'tile';
+    t.style.setProperty('--d', (10 + rnd() * 8).toFixed(2) + 's');
+    t.style.setProperty('--delay', (-rnd() * 18).toFixed(2) + 's');
+    for (let k = 0; k < 3; k++)
+      t.innerHTML += '<i>' + GLYPHS[(seed + r * 7 + c * 13 + k * 29) % GLYPHS.length] + '</i>';
+    board.appendChild(t);
+  }
+  board.children[41].classList.add('open');
+})();
+</script>
+
+<div id="banner"></div>
+
+<script>
+// Params come from the URL fragment (#banner-text=...) because browsers drop
+// ?query strings on file:// URLs. A ?query is accepted too (http(s) usage).
+const raw = location.hash || location.search;
+const p = new URLSearchParams(raw.replace(/^[?#]/, ''));
+const text = p.get('banner-text') || p.get('banner_text') || 'Ready!';
+const sub = p.get('sub-text') || p.get('sub_text') || new Date().toLocaleString();
+document.getElementById('banner').innerHTML =
+  text.replace(/</g,'&lt;') + '<span class="sub">'+sub.replace(/</g,'&lt;')+'</span>';
+</script>
+</body>
+</html>
