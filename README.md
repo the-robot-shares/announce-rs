@@ -130,9 +130,10 @@ announce config path         # print the config file path (works even if the fil
 announce config set key value   # e.g. config set song_volume 40, config set song_library "~/my-songs"
 ```
 
-**Text vs URLs:** message text is passed with `--text "<message>"`. A bare
-positional argument is treated as a **URL to open** (or a profile name after
-`announce profile <name>`) — never as speech text.
+**Text vs URLs:** message text is passed with `--text "<message>"`. Any other
+positional argument is treated as a **URL to open**; a profile name given
+after the `profile` subcommand (`announce profile <name>`) selects a themed
+page. Positional arguments are never speech text.
 
 **Speech audio paths:** `afplay` (built into macOS) plays the buffered TTS
 WAV, the ding and songs. `ffmpeg`/`ffplay` on PATH is needed only for the
