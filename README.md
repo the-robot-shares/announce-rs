@@ -23,7 +23,7 @@ the ding sound ship in the repo; no personal paths, no sidecar installs.
   animated backgrounds: aurora, starfield, bubbles, crt, confetti, pulse-grid,
   plasma, sunburst, waves, embers), `profile` (themed HTML pages; mutually
   exclusive with `background`), `voice` (DashScope TTS), `voice_id`
-  (per-call voice id, e.g. `Cherry` — does not turn speech on by itself,
+  (per-call voice id, e.g. `Serena` — does not turn speech on by itself,
   pair with `voice: true`), `song` (per-call background music from the
   song library — overrides the config song; an invalid song fails the call
   before any page opens).
@@ -38,6 +38,10 @@ silent page while TTS streams in. If the speech fetch fails, the page still
 opens (CLI exits non-zero; MCP returns an error) and the failure is reported
 after the page is up. The `danger` profile is the explicit exception: it
 opens at once and streams the speech when ready.
+
+**Keep spoken messages short.** The current speech model can reword longer
+messages instead of reading them verbatim: in testing, a 60-word message was
+reworded in 3 of 3 runs, while four short messages were read correctly.
 
 ## Profiles
 
@@ -93,7 +97,11 @@ leaves a stale code signature and macOS SIGKILLs (exit 137) the next launch.
 }
 ```
 
-- `voice` — TTS voice id (default: `Cherry`).
+- `voice` — TTS voice id (default: `Cherry`). Verified voices for
+  `qwen3-omni-flash` (each confirmed by a live request on 2026-12-22, not
+  taken from the docs pages): `Cherry`, `Serena`, `Ethan`, `Chelsie`,
+  `Jennifer`, `Aiden`, `Ryan`, `Vivian`. Other ids are accepted with a
+  warning.
 - `model` — TTS model.
 - `song` — default background music (song library stem); applies only to
   announcements with text — never `stop`, `doctor` or `config`.
@@ -161,3 +169,7 @@ which only works if the binary is on your PATH.
 
 The running MCP server holds the old binary until restarted; the CLI picks up
 rebuilds immediately.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
