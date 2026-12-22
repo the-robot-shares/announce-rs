@@ -924,15 +924,15 @@ fn play_ding(volume_pct: u64) {
     }
 }
 
+/// One-up counter so two staging calls in the SAME process (concurrent
+/// threads) never share a staging path — process id alone would race.
+static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Stage `ding.wav` for playback. Concurrent announcements must never see a
 /// half-written file and temp must not fill with stale copies, so: write to
 /// a process-unique temp name, then atomically rename onto ONE stable
 /// content path. The rename never disturbs an already-open reader (rename
 /// swaps the directory entry, not the open inode), and no files accumulate.
-/// One-up counter so two staging calls in the SAME process (concurrent
-/// threads) never share a staging path — process id alone would race.
-static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
-
 fn prepare_ding() -> Result<PathBuf, String> {
     let dir = env::temp_dir();
     let staged = dir.join(format!(
@@ -941,8 +941,11 @@ fn prepare_ding() -> Result<PathBuf, String> {
         STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     let content = dir.join("announce-ding.wav");
-    fs::write(&staged, DING_WAV_BYTES)
-        .map_err(|e| format!("cannot write {}: {e}", staged.display()))?;
+    fs::write(&staged, DING_WAV_BYTES).map_err(|e| {
+        // A failed write (disk full) can leave a partial file behind.
+        let _ = fs::remove_file(&staged);
+        format!("cannot write {}: {e}", staged.display())
+    })?;
     fs::rename(&staged, &content).map_err(|e| {
         let _ = fs::remove_file(&staged);
         format!("cannot stage {}: {e}", content.display())
