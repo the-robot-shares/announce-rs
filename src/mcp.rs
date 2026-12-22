@@ -243,7 +243,7 @@ fn handle_announce_call(params: Option<&Value>) -> Result<Value, (i64, String)> 
         Ok(c) => c,
         Err(e) => return Ok(tool_error(e)),
     };
-    Ok(announce_with_config(&args, &cfg))
+    Ok(announce_with_config(&args, &cfg, &mut RealEffects))
 }
 
 fn tool_error(msg: String) -> Value {
@@ -252,7 +252,11 @@ fn tool_error(msg: String) -> Value {
 
 /// Song resolution + announcement run for an already-validated argument
 /// object and an already-loaded config. Returns the tool result Value.
-fn announce_with_config(args: &Map<String, Value>, cfg: &crate::config::Config) -> Value {
+fn announce_with_config(
+    args: &Map<String, Value>,
+    cfg: &crate::config::Config,
+    effects: &mut dyn crate::Effects,
+) -> Value {
     let text = args.get("text").and_then(Value::as_str).unwrap_or_default();
     let voice = args.get("voice").and_then(Value::as_bool).unwrap_or(false);
     let background = args.get("background").and_then(Value::as_str);
@@ -275,7 +279,7 @@ fn announce_with_config(args: &Map<String, Value>, cfg: &crate::config::Config) 
         None => PageTarget::Celebrate { background },
     };
 
-    match run_announcement(&mut RealEffects, text, target, song_path.as_deref(), &opts) {
+    match run_announcement(effects, text, target, song_path.as_deref(), &opts) {
         Ok(url) => json!({
             "content": [{ "type": "text", "text": url }],
             "isError": false
@@ -312,6 +316,8 @@ pub fn run() -> i32 {
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
     use super::*;
 
     fn req(id: Value, method: &str, params: Value) -> Value {
@@ -488,14 +494,65 @@ mod tests {
         // Drive the split path with an explicit default config — no env
         // mutation, no reading the real ~/.config. An invalid song fails
         // with an isError result BEFORE any page is staged or opened.
+        struct NoEffects {
+            events: Vec<&'static str>,
+        }
+        impl crate::Effects for NoEffects {
+            fn page_url(
+                &mut self,
+                _target: crate::PageTarget,
+                _text: &str,
+            ) -> Result<(String, String), String> {
+                self.events.push("page_url");
+                Ok((String::new(), String::new()))
+            }
+            fn ding(&mut self, _volume_pct: u64) {
+                self.events.push("ding");
+            }
+            fn open_page(&mut self, _url: &str) -> Result<(), String> {
+                self.events.push("open_page");
+                Ok(())
+            }
+            fn start_song(&mut self, _path: &std::path::Path, _volume_pct: u64) {
+                self.events.push("start_song");
+            }
+            fn prepare_speech(
+                &mut self,
+                _text: &str,
+                _opts: &crate::AnnounceOpts,
+            ) -> Result<PathBuf, String> {
+                self.events.push("prepare_speech");
+                Ok(PathBuf::new())
+            }
+            fn play_prepared(&mut self, _path: &Path, _volume_pct: u64) -> Result<(), String> {
+                self.events.push("play_prepared");
+                Ok(())
+            }
+            fn stream_speech(
+                &mut self,
+                _text: &str,
+                _opts: &crate::AnnounceOpts,
+            ) -> Result<(), String> {
+                self.events.push("stream_speech");
+                Ok(())
+            }
+        }
+        let mut effects = NoEffects { events: Vec::new() };
         let args = json!({"text":"x","song":"definitely-not-a-real-song"});
         let args = args.as_object().unwrap();
-        let result = announce_with_config(args, &crate::config::Config::default());
+        let result = announce_with_config(args, &crate::config::Config::default(), &mut effects);
         assert_eq!(result["isError"], true);
         let text = result["content"][0]["text"].as_str().unwrap();
         assert!(
             text.contains("unknown song") || text.contains("cannot read song library"),
             "{text}"
+        );
+        // The claim in the test name, asserted: the song gate rejected the
+        // call BEFORE any page, ding, speech, or song side effect ran.
+        assert!(
+            effects.events.is_empty(),
+            "side effects observed: {:?}",
+            effects.events
         );
     }
 }
