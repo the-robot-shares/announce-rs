@@ -8,17 +8,19 @@
 //!
 //!   1. Speech key     QWEN_API_KEY or DASHSCOPE_API_KEY is set (presence only).
 //!   2. Speech model   DASHSCOPE_TTS_MODEL, default `qwen3-omni-flash`, is named
-//!                     (the model name is printed; it is not secret).
+//!      (the model name is printed; it is not secret).
 //!   3. Speech endpoint  HTTP GET {base}/compatible-mode/v1/models with bearer
-//!                     auth, base = DASHSCOPE_BASE_URL or
-//!                     https://dashscope-intl.aliyuncs.com. Only the status code
-//!                     is reported (10s timeout). The key is handed to curl via
-//!                     a `--config` temp file so it never appears in argv or logs.
+//!      auth, base = DASHSCOPE_BASE_URL or
+//!      https://dashscope-intl.aliyuncs.com. Only the status code
+//!      is reported (10s timeout). The key is handed to curl via
+//!      a `--config` temp file so it never appears in argv or logs.
 //!   4. Music key      SUNO_API_KEY is set (presence only). The Suno endpoint is
-//!                     not probed (no default base is known).
-//!   5. Song library   the configured song library (config `song_library`,
-//!                     default `~/Music/announce-songs`) exists; counts
-//!                     non-hidden .mp3 files.
+//!      not probed (no default base is known).
+//!   5. Config file    the config file loads (`announce config path` prints
+//!      the location); a broken file is a MISS with the parse error.
+//!   6. Song library   the configured song library (config `song_library`,
+//!      default `~/Music/announce-songs`) exists; counts
+//!      non-hidden .mp3 files.
 //!
 //! For every MISS the exact setup step is printed. Exit code 0 when every
 //! required check (1, 2, 3, 5) passes, 1 otherwise.
@@ -32,11 +34,7 @@ const DEFAULT_SPEECH_BASE: &str = "https://dashscope-intl.aliyuncs.com";
 /// Strip one trailing slash so `{base}/path` never doubles up.
 fn trim_base(s: &str) -> String {
     let t = s.trim();
-    if t.ends_with('/') {
-        t[..t.len() - 1].to_string()
-    } else {
-        t.to_string()
-    }
+    t.strip_suffix('/').unwrap_or(t).to_string()
 }
 
 /// Effective TTS model for this check — the SAME resolution speak uses:
@@ -245,9 +243,38 @@ pub fn run() -> i32 {
         },
     });
 
-    // 5. Song library (config `song_library`, default ~/Music/announce-songs)
+    // 5. Config file (malformed or missing HOME must be reported, not
+    // silently swallowed — the config drives every other check below)
+    let cfg = match crate::config::Config::load() {
+        Ok(c) => {
+            checks.push(Check {
+                name: "config file",
+                pass: true,
+                note: format!(
+                    "loaded {}",
+                    crate::config::config_path()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|e| e)
+                ),
+                fix: None,
+            });
+            Some(c)
+        }
+        Err(e) => {
+            checks.push(Check {
+                name: "config file",
+                pass: false,
+                note: e.clone(),
+                fix: Some(format!(
+                    "{e}; fix the file or delete it to fall back to defaults (announce config path prints the location when HOME is set)"
+                )),
+            });
+            None
+        }
+    };
+
+    // 6. Song library (config `song_library`, default ~/Music/announce-songs)
     let home = std::env::var("HOME").unwrap_or_default();
-    let cfg = crate::config::Config::load().ok();
     let lib = crate::config::effective_song_library(
         cfg.as_ref().and_then(|c| c.song_library.as_deref()),
         Path::new(&home),
@@ -304,7 +331,7 @@ pub fn run() -> i32 {
         0
     } else {
         println!(
-            "One or more required checks (speech key, speech model, speech endpoint, song library) failed — apply the fix lines above."
+            "One or more required checks (speech key, speech model, speech endpoint, config file) failed — apply the fix lines above."
         );
         1
     }

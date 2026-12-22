@@ -93,6 +93,8 @@ pub struct AnnounceOpts {
     /// Voice id (`--voice-id` / MCP `voice_id` > config `voice` > default).
     pub voice_id: String,
     pub model: String,
+    /// Play the pop-open ding (config `ding`).
+    pub ding: bool,
     pub speech_timeout_secs: u64,
     pub speech_volume: u64,
     pub song_volume: u64,
@@ -101,32 +103,46 @@ pub struct AnnounceOpts {
 
 impl AnnounceOpts {
     /// Resolve from `voice` flag + optional voice-id override + config.
-    /// Warns (stderr) when the resolved voice id is not in the documented
-    /// list for the default model.
+    /// Warns (stderr) ONLY when speech is actually on (`voice == true`) and
+    /// the resolved voice id is not in the documented list — a
+    /// non-speech announcement must stay silent about TTS settings.
     pub fn resolve(voice: bool, voice_id: Option<&str>, cfg: &config::Config) -> AnnounceOpts {
-        let voice_id = config::effective_voice_id(voice_id, cfg.voice.as_deref());
-        if !config::is_known_voice(&voice_id) {
-            eprintln!(
-                "voice: '{}' is not in the documented voice list for {} (documented: {}); using it anyway",
-                voice_id,
-                config::DEFAULT_TTS_MODEL,
-                config::KNOWN_VOICES.join(", ")
-            );
+        let resolved_voice_id = config::effective_voice_id(voice_id, cfg.voice.as_deref());
+        let model = config::effective_tts_model(
+            None,
+            cfg.model.as_deref(),
+            env::var("DASHSCOPE_TTS_MODEL").ok().as_deref(),
+        );
+        if let Some(warning) = voice_warning(voice, &resolved_voice_id, &model) {
+            eprintln!("{warning}");
         }
         AnnounceOpts {
             voice,
-            voice_id,
-            model: config::effective_tts_model(
-                None,
-                cfg.model.as_deref(),
-                env::var("DASHSCOPE_TTS_MODEL").ok().as_deref(),
-            ),
+            voice_id: resolved_voice_id,
+            model,
+            ding: cfg.ding,
             speech_timeout_secs: cfg.speech_timeout_secs,
             speech_volume: cfg.speech_volume,
             song_volume: cfg.song_volume,
             ding_volume: cfg.ding_volume,
         }
     }
+}
+
+/// Pure warning decision so tests stay hermetic: `Some(message)` when a
+/// speech-on announcement uses an undocumented voice id. The message names
+/// the RESOLVED model (env `DASHSCOPE_TTS_MODEL` / config `model` may
+/// differ from the default — the documented voice list is per-model).
+fn voice_warning(voice: bool, voice_id: &str, model: &str) -> Option<String> {
+    if !voice || config::is_known_voice(voice_id) {
+        return None;
+    }
+    Some(format!(
+        "voice: '{}' is not in the documented voice list for {} (documented: {}); using it anyway",
+        voice_id,
+        model,
+        config::KNOWN_VOICES.join(", ")
+    ))
 }
 
 /// Which page an announcement opens: the generated celebration page (with an
@@ -214,7 +230,9 @@ pub fn run_announcement(
 
     if danger {
         let (open_url, report) = e.page_url(target, text)?;
-        e.ding(opts.ding_volume);
+        if opts.ding {
+            e.ding(opts.ding_volume);
+        }
         e.open_page(&open_url)?;
         if let Some(s) = song {
             e.start_song(s, opts.song_volume);
@@ -237,9 +255,22 @@ pub fn run_announcement(
         _ => None,
     };
 
-    let (open_url, report) = e.page_url(target, text)?;
-    e.ding(opts.ding_volume);
-    e.open_page(&open_url)?;
+    // If staging or opening the page fails after speech was prepared, the
+    // temp WAV must not leak: discard it before propagating the error.
+    let (open_url, report) = match e.page_url(target, text) {
+        Ok(ok) => ok,
+        Err(msg) => {
+            discard_prepared(&prepared);
+            return Err(msg);
+        }
+    };
+    if opts.ding {
+        e.ding(opts.ding_volume);
+    }
+    if let Err(msg) = e.open_page(&open_url) {
+        discard_prepared(&prepared);
+        return Err(msg);
+    }
     if let Some(s) = song {
         e.start_song(s, opts.song_volume);
     }
@@ -259,6 +290,14 @@ pub fn run_announcement(
     Ok(report)
 }
 
+/// Best-effort removal of a prepared-but-never-played temp WAV so that a
+/// failed announcement (page staging or browser open) does not leak files.
+fn discard_prepared(prepared: &Option<Result<PathBuf, String>>) {
+    if let Some(Ok(path)) = prepared {
+        let _ = fs::remove_file(path);
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
 
@@ -275,10 +314,15 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    // `config` runs BEFORE loading: its whole job is to diagnose and repair
+    // a broken config, so a malformed file must not lock the user out.
+    // `config path` works with no usable config at all.
+    if args.first().map(String::as_str) == Some("config") {
+        return run_config(&args);
+    }
+
     // Config file: a malformed or out-of-range value fails here, BEFORE any
     // side effect, with an error naming the file and the offending key.
-    // (The `config` subcommand below handles its own loading so it can
-    // diagnose a broken file.)
     let cfg = match config::Config::load() {
         Ok(c) => c,
         Err(e) => {
@@ -298,10 +342,6 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         };
-    }
-
-    if args.first().map(String::as_str) == Some("config") {
-        return run_config(&args);
     }
 
     let (text, voice, voice_id, song, background, rest) = match parse_flags(&args) {
@@ -369,7 +409,9 @@ fn main() -> ExitCode {
     if let Some(p) = &song_path {
         play_song_background(p, opts.song_volume);
     }
-    play_ding(opts.ding_volume);
+    if opts.ding {
+        play_ding(opts.ding_volume);
+    }
     match open::that(&url) {
         Ok(()) => {
             println!("{url}");
@@ -395,6 +437,7 @@ fn home_dir() -> Result<PathBuf, String> {
 fn embedded_pages_dir() -> Result<PathBuf, String> {
     static DIR: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     DIR.get_or_init(|| {
+        sweep_stale_page_dirs(&env::temp_dir());
         let dir = env::temp_dir().join(format!("announce-pages-{}", std::process::id()));
         fs::create_dir_all(&dir)
             .map_err(|e| format!("cannot create page dir {}: {e}", dir.display()))?;
@@ -406,6 +449,39 @@ fn embedded_pages_dir() -> Result<PathBuf, String> {
         Ok(dir)
     })
     .clone()
+}
+
+/// Announce crashes used to leave `announce-pages-<pid>` dirs in temp
+/// forever. Best-effort sweep: remove ours-named dirs whose mtime is older
+/// than an hour. A fresh dir is NEVER touched — a page the browser may
+/// still be loading is at most minutes old, so age is a safe liveness
+/// signal. All errors are ignored (this is janitorial, never announce-
+/// blocking).
+fn sweep_stale_page_dirs(temp: &Path) {
+    const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(3600);
+    let Ok(entries) = fs::read_dir(temp) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("announce-pages-") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        let Ok(modified) = meta.modified() else { continue };
+        if now
+            .duration_since(modified)
+            .map(|age| age >= STALE_AFTER)
+            .unwrap_or(false)
+        {
+            if meta.is_dir() {
+                let _ = fs::remove_dir_all(entry.path());
+            } else {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 /// `announce profile [<name> [<version>]]` — resolve a profile and open its
@@ -421,7 +497,9 @@ fn run_profile(args: &[String], cfg: &config::Config) -> Result<String, String> 
     let version = args.get(2).map(String::as_str);
     let path = get_profile(&name, version)?;
     let url = file_url(&path);
-    play_ding(cfg.ding_volume);
+    if cfg.ding {
+        play_ding(cfg.ding_volume);
+    }
     open::that(&url).map_err(|e| format!("failed to open browser: {e}"))?;
     Ok(url)
 }
@@ -803,17 +881,19 @@ fn play_song_background(path: &Path, volume_pct: u64) {
     }
 }
 
-/// Best-effort pop-open ding: write the embedded `ding.wav` to a temp file
-/// and play it with afplay, detached, recording its PID in the playback
+/// Best-effort pop-open ding: stage the embedded `ding.wav` in temp and
+/// play it with afplay, detached, recording its PID in the playback
 /// registry exactly like the song/TTS players so `announce stop` can end it.
 /// NEVER fails the announce — write, spawn or registry errors are logged to
 /// stderr only.
 fn play_ding(volume_pct: u64) {
-    let path = env::temp_dir().join("announce-ding.wav");
-    if let Err(e) = fs::write(&path, DING_WAV_BYTES) {
-        eprintln!("ding: cannot write {} (ignored): {e}", path.display());
-        return;
-    }
+    let path = match prepare_ding() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("ding: {e} (ignored)");
+            return;
+        }
+    };
     let child = std::process::Command::new("afplay")
         .arg("-v")
         .arg(volume_scale(volume_pct))
@@ -829,6 +909,24 @@ fn play_ding(volume_pct: u64) {
         }
         Err(e) => eprintln!("ding: failed to start afplay (ignored): {e}"),
     }
+}
+
+/// Stage `ding.wav` for playback. Concurrent announcements must never see a
+/// half-written file and temp must not fill with stale copies, so: write to
+/// a process-unique temp name, then atomically rename onto ONE stable
+/// content path. The rename never disturbs an already-open reader (rename
+/// swaps the directory entry, not the open inode), and no files accumulate.
+fn prepare_ding() -> Result<PathBuf, String> {
+    let dir = env::temp_dir();
+    let staged = dir.join(format!("announce-ding-{}.wav.tmp", std::process::id()));
+    let content = dir.join("announce-ding.wav");
+    fs::write(&staged, DING_WAV_BYTES)
+        .map_err(|e| format!("cannot write {}: {e}", staged.display()))?;
+    fs::rename(&staged, &content).map_err(|e| {
+        let _ = fs::remove_file(&staged);
+        format!("cannot stage {}: {e}", content.display())
+    })?;
+    Ok(content)
 }
 
 /// Config volume percent (0-100) → afplay `-v` scale value.
@@ -1611,12 +1709,17 @@ fn run_config(args: &[String]) -> ExitCode {
                 ExitCode::SUCCESS
             }
         }
-        Some("show") => {
-            config_print();
-            ExitCode::SUCCESS
-        }
+        Some("show") => config_print(),
         Some("path") => {
-            println!("{}", config::config_path().display());
+            // Must work even with a broken or unusable config: the whole
+            // point is telling the user WHERE the config lives.
+            match config::config_path() {
+                Ok(p) => println!("{}", p.display()),
+                Err(e) => {
+                    eprintln!("announce: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
             ExitCode::SUCCESS
         }
         Some("set") => match (
@@ -1637,13 +1740,21 @@ fn run_config(args: &[String]) -> ExitCode {
 }
 
 /// Print the current config as JSON (or the load error, naming file+key).
-fn config_print() {
+/// Fails the process when the config cannot be loaded — a silent success
+/// would leave scripts trusting output that was never produced.
+fn config_print() -> ExitCode {
     match config::Config::load() {
-        Ok(c) => println!(
-            "{}",
-            serde_json::to_string_pretty(&c.to_value()).unwrap_or_default()
-        ),
-        Err(e) => eprintln!("announce: {e}"),
+        Ok(c) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&c.to_value()).unwrap_or_default()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("announce: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -1657,10 +1768,10 @@ fn config_set(key: &str, value: &str) -> ExitCode {
     });
     match result {
         Ok(_) => {
-            println!(
-                "saved {key} = {value} to {}",
-                config::config_path().display()
-            );
+            let where_ = config::config_path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|e| e);
+            println!("saved {key} = {value} to {where_}");
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -1696,7 +1807,9 @@ fn config_menu() -> ExitCode {
     };
     println!(
         "announce config — editing {}",
-        config::config_path().display()
+        config::config_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|e| e)
     );
     loop {
         println!("\nCurrent settings:");
@@ -1802,7 +1915,12 @@ fn config_menu() -> ExitCode {
             }
             "s" => match cfg.save() {
                 Ok(()) => {
-                    println!("saved to {}", config::config_path().display());
+                    println!(
+                        "saved to {}",
+                        config::config_path()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|e| e)
+                    );
                     return ExitCode::SUCCESS;
                 }
                 Err(e) => eprintln!("announce: {e}"),
@@ -2291,6 +2409,11 @@ mod tests {
     struct Recorder {
         events: Vec<String>,
         fail_prepare: bool,
+        fail_page_url: bool,
+        fail_open: bool,
+        /// Path of the (real) temp WAV `prepare_speech` creates on success,
+        /// so leak tests can watch it get cleaned up.
+        prepared_path: PathBuf,
     }
 
     impl Recorder {
@@ -2298,6 +2421,12 @@ mod tests {
             Recorder {
                 events: Vec::new(),
                 fail_prepare,
+                fail_page_url: false,
+                fail_open: false,
+                prepared_path: env::temp_dir().join(format!(
+                    "announce-ordering-test-{}.wav",
+                    std::process::id()
+                )),
             }
         }
     }
@@ -2308,6 +2437,9 @@ mod tests {
             target: PageTarget,
             _text: &str,
         ) -> Result<(String, String), String> {
+            if self.fail_page_url {
+                return Err("voice: cannot stage page".into());
+            }
             let name = match target {
                 PageTarget::Celebrate { .. } => "celebrate",
                 PageTarget::Profile { name } => name,
@@ -2319,6 +2451,9 @@ mod tests {
             self.events.push("ding".into());
         }
         fn open_page(&mut self, _url: &str) -> Result<(), String> {
+            if self.fail_open {
+                return Err("failed to open browser: no browser".into());
+            }
             self.events.push("open".into());
             Ok(())
         }
@@ -2330,11 +2465,15 @@ mod tests {
             if self.fail_prepare {
                 Err("voice: HTTP 429".into())
             } else {
-                Ok(env::temp_dir().join("announce-ordering-test.wav"))
+                // A real file: the orchestrator must remove it if the run
+                // fails before playback.
+                fs::write(&self.prepared_path, b"RIFF-test").unwrap();
+                Ok(self.prepared_path.clone())
             }
         }
-        fn play_prepared(&mut self, _path: &Path, _volume_pct: u64) -> Result<(), String> {
+        fn play_prepared(&mut self, path: &Path, _volume_pct: u64) -> Result<(), String> {
             self.events.push("play".into());
+            let _ = fs::remove_file(path); // mirrors RealEffects' post-play cleanup
             Ok(())
         }
         fn stream_speech(&mut self, _text: &str, _opts: &AnnounceOpts) -> Result<(), String> {
@@ -2348,11 +2487,19 @@ mod tests {
             voice: true,
             voice_id: "Cherry".into(),
             model: "qwen3-omni-flash".into(),
+            ding: true,
             speech_timeout_secs: 120,
             speech_volume: 100,
             song_volume: 100,
             ding_volume: 100,
         }
+    }
+
+    /// Same but with the ding suppressed (config `ding: false`).
+    fn ordering_opts_no_ding() -> AnnounceOpts {
+        let mut o = ordering_opts();
+        o.ding = false;
+        o
     }
 
     #[test]
@@ -2489,7 +2636,133 @@ mod tests {
         assert_eq!(volume_scale(55), "0.55");
     }
 
-    /// Manual check (`cargo test -- --ignored`): run the real --background    /// pipeline (read celebrate page → inject text + style) for aurora AND
+    #[test]
+    fn ding_false_suppresses_the_ding_in_the_normal_flow() {
+        let mut rec = Recorder::new(false);
+        run_announcement(
+            &mut rec,
+            "hello",
+            PageTarget::Celebrate { background: None },
+            None,
+            &ordering_opts_no_ding(),
+        )
+        .unwrap();
+        assert!(
+            !rec.events.contains(&"ding".to_string()),
+            "ding=false must not ding: {:?}",
+            rec.events
+        );
+        // The rest of the announcement still happens.
+        assert!(rec.events.contains(&"open".to_string()));
+        assert!(rec.events.contains(&"play".to_string()));
+    }
+
+    #[test]
+    fn ding_false_suppresses_the_ding_in_the_danger_flow() {
+        let mut rec = Recorder::new(false);
+        run_announcement(
+            &mut rec,
+            "hello",
+            PageTarget::Profile { name: "danger" },
+            None,
+            &ordering_opts_no_ding(),
+        )
+        .unwrap();
+        assert_eq!(
+            rec.events,
+            vec!["page:danger".to_string(), "open".to_string(), "stream".to_string()],
+            "ding=false must not ding in the danger flow"
+        );
+    }
+
+    #[test]
+    fn prepared_wav_is_removed_when_page_staging_fails() {
+        let mut rec = Recorder::new(false);
+        rec.fail_page_url = true;
+        let out = run_announcement(
+            &mut rec,
+            "hello",
+            PageTarget::Celebrate { background: None },
+            None,
+            &ordering_opts(),
+        );
+        assert!(out.is_err());
+        assert!(
+            !rec.prepared_path.exists(),
+            "temp WAV leaked after page_url failure"
+        );
+    }
+
+    #[test]
+    fn prepared_wav_is_removed_when_open_page_fails() {
+        let mut rec = Recorder::new(false);
+        rec.fail_open = true;
+        let out = run_announcement(
+            &mut rec,
+            "hello",
+            PageTarget::Celebrate { background: None },
+            None,
+            &ordering_opts(),
+        );
+        assert!(out.is_err());
+        assert!(
+            !rec.prepared_path.exists(),
+            "temp WAV leaked after open_page failure"
+        );
+    }
+
+    #[test]
+    fn voice_warning_fires_only_for_voice_on_with_unknown_id() {
+        // Speech off: never warn, whatever the voice id.
+        assert!(voice_warning(false, "Totally-Bogus", "qwen3-omni-flash").is_none());
+        // Speech on, documented voice: no warning.
+        assert!(voice_warning(true, "Cherry", "qwen3-omni-flash").is_none());
+        // Speech on, unknown voice: warn, and name the RESOLVED model.
+        let w = voice_warning(true, "Totally-Bogus", "some-other-model").unwrap();
+        assert!(w.contains("some-other-model"), "warning: {w}");
+        assert!(w.contains("Totally-Bogus"), "warning: {w}");
+    }
+
+    #[test]
+    fn prepare_ding_stages_content_atomically_without_piling_files() {
+        let path = prepare_ding().expect("prepare_ding");
+        // One stable content path, holding the real bytes.
+        assert_eq!(path, env::temp_dir().join("announce-ding.wav"));
+        let bytes = fs::read(&path).expect("read staged ding");
+        assert_eq!(bytes, DING_WAV_BYTES);
+        // Staging copy is gone — nothing accumulates in temp.
+        let staged = env::temp_dir().join(format!(
+            "announce-ding-{}.wav.tmp",
+            std::process::id()
+        ));
+        assert!(!staged.exists(), "staging file left behind: {}", staged.display());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sweep_stale_page_dirs_removes_only_aged_entries() {
+        let root = env::temp_dir().join(format!("announce-sweep-test-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        // A stale STRAY FILE (aged mtime 2h into the past) and a fresh dir.
+        // Directories cannot be utimes-d via std, so the aged entry is a
+        // file — the sweep handles both and the age check is identical.
+        let old = root.join("announce-pages-999001");
+        let fresh = root.join("announce-pages-999002");
+        fs::write(&old, b"stray").unwrap();
+        fs::create_dir_all(&fresh).unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&old).unwrap();
+        let aged = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        f.set_times(std::fs::FileTimes::new().set_modified(aged)).unwrap();
+        drop(f);
+        sweep_stale_page_dirs(&root);
+        assert!(!old.exists(), "stale page entry must be swept");
+        assert!(fresh.exists(), "fresh page dir must NEVER be swept");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+
+    /// Manual check (`cargo test -- --ignored`): run the real --background
+    /// pipeline (read celebrate page → inject text + style) for aurora AND
     /// crt, write the temp pages, WITHOUT opening a browser. Asserts each
     /// carries its own keyframes + the transparent html,body override, and
     /// that the two pages' CSS actually differs.

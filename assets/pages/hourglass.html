@@ -73,13 +73,13 @@
     opacity:var(--o,.5);
     /* base transform = the static reduced-motion composition (--y0 scatter);
        the float keyframes fully override it while animating */
-    transform:translate3d(0,var(--y0,50vh),0);
+    transform:translate3d(0,calc(-1 * var(--y0,50vh)),0);
     animation:float var(--d,24s) ease-in-out infinite alternate;
     animation-delay:var(--delay,0s);
     will-change:transform}
   @keyframes float{
-    from{transform:translate3d(0,var(--y0,50vh),0)}
-    to  {transform:translate3d(var(--sway,20px),calc(var(--y0,50vh) - 18vh),0)}}
+    from{transform:translate3d(0,calc(-1 * var(--y0,50vh)),0)}
+    to  {transform:translate3d(var(--sway,20px),calc(-1 * var(--y0,50vh) - 18vh),0)}}
 
   /* ================= Rendered brass hourglass hero ======================= */
   .hero{position:fixed;left:50%;top:58%;z-index:3;

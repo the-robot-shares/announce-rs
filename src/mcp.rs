@@ -182,14 +182,16 @@ fn handle_announce_call(params: Option<&Value>) -> Result<Value, (i64, String)> 
     let Some(text) = args.get("text").and_then(Value::as_str) else {
         return Err((-32602, "Invalid params: text (string) is required".into()));
     };
-    let voice = match args.get("voice") {
+    let _ = text;
+    // Type validation only — values are re-extracted in announce_with_config.
+    let _voice = match args.get("voice") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
         Some(_) => {
             return Err((-32602, "Invalid params: voice must be a boolean".into()));
         }
     };
-    let background = match args.get("background") {
+    let _background = match args.get("background") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.as_str()),
         Some(_) => {
@@ -197,7 +199,7 @@ fn handle_announce_call(params: Option<&Value>) -> Result<Value, (i64, String)> 
         }
     };
 
-    let profile = match args.get("profile") {
+    let _profile = match args.get("profile") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.as_str()),
         Some(_) => {
@@ -205,7 +207,7 @@ fn handle_announce_call(params: Option<&Value>) -> Result<Value, (i64, String)> 
         }
     };
 
-    let voice_id = match args.get("voice_id") {
+    let _voice_id = match args.get("voice_id") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.as_str()),
         Some(_) => {
@@ -213,7 +215,7 @@ fn handle_announce_call(params: Option<&Value>) -> Result<Value, (i64, String)> 
         }
     };
 
-    let song_param = match args.get("song") {
+    let _song_param = match args.get("song") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.as_str()),
         Some(_) => {
@@ -221,6 +223,8 @@ fn handle_announce_call(params: Option<&Value>) -> Result<Value, (i64, String)> 
         }
     };
 
+    let profile = args.get("profile").and_then(Value::as_str);
+    let background = args.get("background").and_then(Value::as_str);
     if profile.is_some() && background.is_some() {
         return Err((
             -32602,
@@ -230,37 +234,53 @@ fn handle_announce_call(params: Option<&Value>) -> Result<Value, (i64, String)> 
 
     // Tool-level failures from here on (config, song) are reported as
     // isError results — they are call failures, not protocol errors.
-    fn tool_error(msg: String) -> Value {
-        json!({ "content": [{ "type": "text", "text": msg }], "isError": true })
-    }
-
-    // Config load + song resolution happen BEFORE any side effect: a broken
-    // config file or an invalid song fails the call without opening anything.
+    // Config load happens BEFORE any side effect: a broken config file
+    // fails the call without opening anything. Song resolution + the run
+    // itself live in `announce_with_config` (split out so tests can pass a
+    // `Config` directly instead of mutating process env, which is racy and
+    // `unsafe` across threads).
     let cfg = match crate::config::Config::load() {
         Ok(c) => c,
         Err(e) => return Ok(tool_error(e)),
     };
+    Ok(announce_with_config(&args, &cfg))
+}
+
+fn tool_error(msg: String) -> Value {
+    json!({ "content": [{ "type": "text", "text": msg }], "isError": true })
+}
+
+/// Song resolution + announcement run for an already-validated argument
+/// object and an already-loaded config. Returns the tool result Value.
+fn announce_with_config(args: &Map<String, Value>, cfg: &crate::config::Config) -> Value {
+    let text = args.get("text").and_then(Value::as_str).unwrap_or_default();
+    let voice = args.get("voice").and_then(Value::as_bool).unwrap_or(false);
+    let background = args.get("background").and_then(Value::as_str);
+    let profile = args.get("profile").and_then(Value::as_str);
+    let voice_id = args.get("voice_id").and_then(Value::as_str);
+    let song_param = args.get("song").and_then(Value::as_str);
+
     let song_spec = song_param.map(str::to_string).or_else(|| cfg.song.clone());
     let song_path = match song_spec.as_deref() {
-        Some(s) => match crate::song_library_dir(&cfg).and_then(|lib| crate::resolve_song(s, &lib))
+        Some(s) => match crate::song_library_dir(cfg).and_then(|lib| crate::resolve_song(s, &lib))
         {
             Ok(p) => Some(p),
-            Err(e) => return Ok(tool_error(e)),
+            Err(e) => return tool_error(e),
         },
         None => None,
     };
-    let opts = AnnounceOpts::resolve(voice, voice_id, &cfg);
+    let opts = AnnounceOpts::resolve(voice, voice_id, cfg);
     let target = match profile {
         Some(name) => PageTarget::Profile { name },
         None => PageTarget::Celebrate { background },
     };
 
     match run_announcement(&mut RealEffects, text, target, song_path.as_deref(), &opts) {
-        Ok(url) => Ok(json!({
+        Ok(url) => json!({
             "content": [{ "type": "text", "text": url }],
             "isError": false
-        })),
-        Err(e) => Ok(tool_error(e)),
+        }),
+        Err(e) => tool_error(e),
     }
 }
 
@@ -296,18 +316,6 @@ mod tests {
 
     fn req(id: Value, method: &str, params: Value) -> Value {
         json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
-    }
-
-    /// Point ANNOUNCE_CONFIG at a nonexistent path so unit tests never read
-    /// the real ~/.config (same literal in every test → concurrent sets are
-    /// harmless).
-    fn test_config_isolated() {
-        unsafe {
-            std::env::set_var(
-                "ANNOUNCE_CONFIG",
-                "/nonexistent/announce-mcp-test/config.json",
-            );
-        }
     }
 
     #[test]
@@ -464,7 +472,8 @@ mod tests {
 
     #[test]
     fn tools_call_bad_voice_id_or_song_type_is_invalid_params() {
-        test_config_isolated();
+        // Type validation fires BEFORE config load, so no config (or env)
+        // setup is needed here.
         for prop in ["voice_id", "song"] {
             let mut params = json!({"name":"announce","arguments":{"text":"x"}});
             params["arguments"][prop] = json!(7);
@@ -475,21 +484,15 @@ mod tests {
     }
 
     #[test]
-    fn tools_call_invalid_song_is_tool_error_before_any_page_side_effect() {
-        test_config_isolated();
-        let reply = handle_line(
-            &req(
-                Value::from(13),
-                "tools/call",
-                json!({"name":"announce","arguments":{"text":"x","song":"definitely-not-a-real-song"}}),
-            )
-            .to_string(),
-        )
-        .unwrap();
-        // Tool-level failure (isError result), reported before any page is
-        // opened — song resolution happens before the effects run.
-        assert_eq!(reply["result"]["isError"], true);
-        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+    fn announce_with_config_invalid_song_is_tool_error_before_any_page_side_effect() {
+        // Drive the split path with an explicit default config — no env
+        // mutation, no reading the real ~/.config. An invalid song fails
+        // with an isError result BEFORE any page is staged or opened.
+        let args = json!({"text":"x","song":"definitely-not-a-real-song"});
+        let args = args.as_object().unwrap();
+        let result = announce_with_config(args, &crate::config::Config::default());
+        assert_eq!(result["isError"], true);
+        let text = result["content"][0]["text"].as_str().unwrap();
         assert!(
             text.contains("unknown song") || text.contains("cannot read song library"),
             "{text}"

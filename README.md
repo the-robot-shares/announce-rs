@@ -99,7 +99,9 @@ leaves a stale code signature and macOS SIGKILLs (exit 137) the next launch.
   announcements with text — never `stop`, `doctor` or `config`.
 - `song_library` — directory `song`/`--song` names resolve against (`~` is
   expanded); default `~/Music/announce-songs`. Explicit absolute .mp3 paths
-  work even without a library.
+  work even without a library — this is intentional for a local personal
+  tool (only `.mp3` files are accepted, and players are spawned directly,
+  never through a shell).
 - `speech_volume`, `song_volume`, `ding_volume` — 0-100.
 - `speech_timeout_secs` — per-request TTS fetch timeout.
 
@@ -112,15 +114,29 @@ resolution.
 ## CLI
 
 ```
+announce --text "hello there" --voice --voice-id Cherry
+                             # celebration page, spoken text (per-call voice id;
+                             # --voice-id alone does NOT turn speech on)
+announce --text "hello there"           # celebration page, silent
+announce --text "done" --voice          # spoken, default voice
+announce --text "hello" --song "achieved"   # with background music
+announce --background aurora --text "deployed"  # custom background
+announce https://example.com # open a URL (positional args are URLs, not text)
 announce profile bubbles     # pop a themed page (ding included)
-announce "hello there"       # celebration page with speech text
-announce --voice-id Cherry --voice "done"   # per-call voice (does not turn speech on by itself)
 announce stop                # kill playback
 announce config              # interactive numbered menu (10 previews the selected voice)
 announce config show         # print the effective config
-announce config path         # print the config file path
+announce config path         # print the config file path (works even if the file is broken)
 announce config set key value   # e.g. config set song_volume 40, config set song_library "~/my-songs"
 ```
+
+**Text vs URLs:** message text is passed with `--text "<message>"`. A bare
+positional argument is treated as a **URL to open** (or a profile name after
+`announce profile <name>`) — never as speech text.
+
+**Speech audio paths:** `afplay` (built into macOS) plays the buffered TTS
+WAV, the ding and songs. `ffmpeg`/`ffplay` on PATH is needed only for the
+`danger` profile, which streams speech live instead of buffering.
 
 Without a TTY, bare `announce config` prints the current config and exits.
 Writes are atomic (temp file + rename) and preserve unknown keys.

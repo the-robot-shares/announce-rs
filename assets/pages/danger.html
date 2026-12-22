@@ -18,6 +18,12 @@
   @keyframes shake{0%,92%,100%{transform:translate(-50%,-50%)}94%{transform:translate(calc(-50% - 5px),-50%)}
     96%{transform:translate(calc(-50% + 5px),-50%)}98%{transform:translate(calc(-50% - 3px),-50%)}}
   #banner .sub{display:block;margin-top:10px;font-size:clamp(13px,1.8vw,18px);font-weight:400;color:#ffb4a0}
+  /* reduced motion: no alarm pulse, no banner shake. The particle canvas is
+     handled in JS (one static render, no rAF loop). The banner + dark red
+     backdrop alone keep the alert fully legible. */
+  @media (prefers-reduced-motion: reduce){
+    body::after,#banner{animation:none}
+  }
 </style>
 </head>
 <body>
@@ -35,18 +41,33 @@ document.getElementById('banner').innerHTML =
 const c=document.getElementById('fx'),x=c.getContext('2d');
 let W,H;function rs(){W=c.width=innerWidth;H=c.height=innerHeight}rs();addEventListener('resize',rs);
 const R=(a,b)=>a+Math.random()*(b-a);
+const REDUCED=matchMedia('(prefers-reduced-motion: reduce)').matches;
 // flame/ember particles rise from the bottom edge, shrink and cool from white-yellow to deep red
 class Flame{constructor(){this.x=R(0,W);this.y=H+10;this.vx=R(-.6,.6);this.vy=-R(1.6,5.2);
   this.r=R(14,46);this.life=1;this.d=R(.006,.017)}
  step(){this.x+=this.vx+Math.sin(this.y/38)*.7;this.y+=this.vy;this.r*=.992;this.life-=this.d;return this.life>0&&this.r>1.5}}
 class Ember{constructor(){this.x=R(0,W);this.y=H;this.vx=R(-1.2,1.2);this.vy=-R(2.5,7);this.life=1}
  step(){this.x+=this.vx;this.y+=this.vy;this.vy+=.012;this.life-=.007;return this.life>0}}
+// Hard particle ceilings: spawn is capped per frame AND in total, so the
+// steady state can never exceed these counts regardless of tab throttling
+// or timer clumping (each flame is a live radial gradient — expensive).
+const MAX_FLAMES=220,MAX_EMBERS=80;
 let flames=[],embers=[],last=0;
+// Reduced motion: draw ONE static bed of low flames at the bottom edge
+// (fully rendered scene, zero animation) and never start the rAF loop.
+if(REDUCED){
+  const draw=(f,alpha)=>{const g=x.createRadialGradient(f.x,f.y,0,f.x,f.y,f.r);
+    const l=f.life;
+    g.addColorStop(0,`rgba(255,${(200*l+40)|0},${(60*l)|0},${alpha*(.5*l+.1)})`);
+    g.addColorStop(1,'rgba(160,10,0,0)');
+    x.fillStyle=g;x.beginPath();x.arc(f.x,f.y,f.r,0,7);x.fill()};
+  for(let i=0;i<40;i++){const f=new Flame();f.y=H-R(0,60);f.life=R(.5,1);draw(f,.7)}
+}else{
 function frame(t){requestAnimationFrame(frame);if(t-last<16)return;last=t;
  x.globalCompositeOperation='source-over';x.fillStyle='rgba(20,5,5,.22)';x.fillRect(0,0,W,H);
  x.globalCompositeOperation='lighter';
- for(let i=0;i<6;i++)flames.push(new Flame());
- if(Math.random()<.5)embers.push(new Ember());
+ if(flames.length<MAX_FLAMES)for(let i=0;i<6&&flames.length<MAX_FLAMES;i++)flames.push(new Flame());
+ if(embers.length<MAX_EMBERS&&Math.random()<.5)embers.push(new Ember());
  flames=flames.filter(f=>{f.step();
    const g=x.createRadialGradient(f.x,f.y,0,f.x,f.y,f.r);
    const l=f.life;
@@ -56,6 +77,7 @@ function frame(t){requestAnimationFrame(frame);if(t-last<16)return;last=t;
  embers=embers.filter(e=>{e.step();x.globalAlpha=Math.max(e.life,0);x.fillStyle='#ffb347';
    x.beginPath();x.arc(e.x,e.y,1.8,0,7);x.fill();x.globalAlpha=1;return e.life>0})}
 requestAnimationFrame(frame);
+}
 </script>
 </body>
 </html>

@@ -67,23 +67,31 @@ impl Default for Config {
 
 /// Path of the config file. Honors `ANNOUNCE_CONFIG` (tests inject a temp
 /// path here so unit tests never touch the real `~/.config`).
-pub fn config_path() -> PathBuf {
+/// Errors (instead of falling back to a relative path) when neither
+/// `ANNOUNCE_CONFIG` nor `HOME` is set — writing `.config/announce/…` into
+/// the current working directory would be a surprise.
+pub fn config_path() -> Result<PathBuf, String> {
     if let Ok(p) = std::env::var("ANNOUNCE_CONFIG")
         && !p.is_empty()
     {
-        return PathBuf::from(p);
+        return Ok(PathBuf::from(p));
     }
     let home = std::env::var("HOME").unwrap_or_default();
-    Path::new(&home)
+    if home.is_empty() {
+        return Err(
+            "config: cannot locate the config file: set ANNOUNCE_CONFIG or HOME".to_string(),
+        );
+    }
+    Ok(Path::new(&home)
         .join(".config")
         .join("announce")
-        .join("config.json")
+        .join("config.json"))
 }
 
 impl Config {
     /// Load the config file (missing file = defaults).
     pub fn load() -> Result<Config, String> {
-        Config::load_from(&config_path())
+        Config::load_from(&config_path()?)
     }
 
     /// Load + validate the config at `path`. Missing file = defaults;
@@ -249,7 +257,7 @@ impl Config {
 
     /// Save to the config path (atomic: temp file + rename).
     pub fn save(&self) -> Result<(), String> {
-        self.save_to(&config_path())
+        self.save_to(&config_path()?)
     }
 
     /// Save to `path` atomically: write `path.json.tmp-<pid>` in the same
@@ -261,7 +269,11 @@ impl Config {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("config: cannot create {}: {e}", parent.display()))?;
         }
-        let text = serde_json::to_string_pretty(&self.to_value()).unwrap_or_default() + "\n";
+        // Never overwrite the file with empty content: a serialization
+        // failure is an error, not an empty save.
+        let mut text = serde_json::to_string_pretty(&self.to_value())
+            .map_err(|e| format!("config: cannot serialize config: {e}"))?;
+        text.push('\n');
         let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
         fs::write(&tmp, text)
             .map_err(|e| format!("config: cannot write {}: {e}", tmp.display()))?;
@@ -322,10 +334,17 @@ pub fn effective_tts_model(
 }
 
 /// Effective voice id: CLI/MCP param, then config `voice`, then the default.
+/// Values are trimmed; empty/whitespace values count as unset and fall
+/// through (an empty voice id would produce an invalid TTS request).
 pub fn effective_voice_id(cli: Option<&str>, cfg_voice: Option<&str>) -> String {
-    cli.map(str::to_string)
-        .or_else(|| cfg_voice.map(str::to_string))
-        .unwrap_or_else(|| DEFAULT_TTS_VOICE.to_string())
+    for candidate in [cli, cfg_voice] {
+        if let Some(v) = candidate.map(str::trim)
+            && !v.is_empty()
+        {
+            return v.to_string();
+        }
+    }
+    DEFAULT_TTS_VOICE.to_string()
 }
 
 /// True when `id` is in the documented voice list for the default model.
@@ -528,5 +547,34 @@ mod tests {
         assert_eq!(effective_voice_id(None, Some("Ethan")), "Ethan");
         assert!(is_known_voice("cherry"));
         assert!(!is_known_voice("Tina"));
+        // whitespace voice ids are trimmed, not passed through verbatim
+        assert_eq!(effective_voice_id(Some("  Ethan  "), None), "Ethan");
+        // Regression (PR #1): an empty/blank voice id must count as unset and
+        // fall through — it used to override the default with an invalid
+        // empty TTS voice.
+        assert_eq!(effective_voice_id(Some("   "), Some("Cherry")), "Cherry");
+        assert_eq!(effective_voice_id(Some(""), None), "Cherry");
+        assert_eq!(effective_voice_id(None, Some(" ")), "Cherry");
+    }
+
+    #[test]
+    fn save_to_never_writes_an_empty_or_unparseable_file() {
+        // Defensive invariant for PR #1 finding: save_to must fail (not
+        // truncate the config to empty) if serialization ever fails. In
+        // practice serde_json::Value serialization is total, so the test
+        // pins the observable invariant: a saved file is always non-empty,
+        // newline-terminated valid JSON that loads back equal.
+        let p = tmp("save-invariant");
+        let mut c = Config::default();
+        c.apply("voice", "Cherry").unwrap();
+        c.apply("ding", "false").unwrap();
+        c.extra.insert("weird".into(), serde_json::json!({"a": [1, 2]}));
+        c.save_to(&p).unwrap();
+        let text = fs::read_to_string(&p).unwrap();
+        assert!(!text.trim().is_empty(), "save wrote an empty file");
+        assert!(text.ends_with('\n'), "save did not terminate with a newline");
+        let reloaded = Config::load_from(&p).unwrap();
+        assert_eq!(reloaded, c);
+        fs::remove_file(&p).unwrap();
     }
 }

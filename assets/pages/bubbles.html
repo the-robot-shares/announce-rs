@@ -90,7 +90,7 @@
     opacity:var(--o,.8);
     /* base transform = the static reduced-motion composition (--y0 scatter);
        the rise keyframes fully override it while animating */
-    transform:translate3d(0,var(--y0,55vh),0);
+    transform:translate3d(0,calc(-1 * var(--y0,55vh)),0);
     animation:rise var(--d,16s) linear infinite;
     animation-delay:var(--delay,0s);
     will-change:transform}
