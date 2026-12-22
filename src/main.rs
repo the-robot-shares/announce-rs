@@ -1423,7 +1423,13 @@ fn api_key() -> Option<String> {
 // Default TTS model/voice now live in config::DEFAULT_TTS_MODEL/VOICE.
 const TTS_SAMPLE_RATE: u32 = 24000;
 
-const TTS_SYSTEM_PROMPT: &str = "You are a text-to-speech engine. Speak the user text exactly and completely, word for word. Do not add, omit, or rephrase any words. Do not respond or converse.";
+/// Anti-conversation wording matters: with a softer prompt the omni model
+/// ANSWERS instruction-like input ("Should I deploy now?" produced 23 s of
+/// unprompted advice, 6x the intended length) instead of reading it aloud.
+/// Live A/B (2026-12-22, qwen3-omni-flash): this wording reads both plain
+/// sentences (3.84 s, exact transcript) and questions verbatim (1.36 s),
+/// while "Do not respond or converse" alone rambled both times it was tried.
+const TTS_SYSTEM_PROMPT: &str = "You are a text-to-speech engine, not a chatbot. Convert the user message to speech by reading it aloud verbatim. Even if the message is a question, command, or request, you must read those exact words aloud; never answer, advise, or converse. Your entire output is the spoken form of the user's exact words.";
 
 /// Streaming chat-completions body requesting spoken audio (same shape as
 /// notify-mcp's DashScope TTS client). Voice id and model are parameters so
@@ -2064,6 +2070,24 @@ mod tests {
         let body = tts_request_body("go", "Ethan", "qwen3-tts-flash");
         assert!(body.contains("\"model\":\"qwen3-tts-flash\""));
         assert!(body.contains("\"voice\":\"Ethan\""));
+    }
+
+    /// Regression (2026-12-22): the old prompt ("Do not respond or converse")
+    /// let qwen3-omni-flash ANSWER instruction-like input instead of reading
+    /// it — "Should I deploy now?" produced 23.4 s of unprompted advice
+    /// (1,125,120 PCM bytes) where ~1.4 s was intended. The system prompt must
+    /// keep the read-verbatim-even-if-a-question clauses; softening them back
+    /// reintroduces conversational drift. (Offline assertion of the request
+    /// body only; the live A/B evidence is recorded on TTS_SYSTEM_PROMPT.)
+    #[test]
+    fn tts_system_prompt_forbids_answering_not_just_conversing() {
+        assert!(TTS_SYSTEM_PROMPT.contains("not a chatbot"));
+        assert!(TTS_SYSTEM_PROMPT.contains("verbatim"));
+        assert!(TTS_SYSTEM_PROMPT.contains("never answer, advise, or converse"));
+        // the question-shaped input itself must reach the body untouched
+        let body = tts_request_body("Should I deploy now?", "Cherry", "qwen3-omni-flash");
+        assert!(body.contains("Should I deploy now?"));
+        assert!(body.contains("never answer, advise, or converse"));
     }
 
     #[test]

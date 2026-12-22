@@ -62,7 +62,7 @@ never fails the announce); its PID is registered in
 ## Build & install
 
 ```
-git clone <this-repo> announce-rs
+git clone https://github.com/the-robot-shares/announce-rs.git announce-rs
 cd announce-rs
 cargo build --release
 mkdir -p ~/Applications/announce
@@ -127,17 +127,20 @@ Writes are atomic (temp file + rename) and preserve unknown keys.
 
 ## MCP registration
 
-From the repo directory (your shell expands `$PWD` before claude sees it):
+Register the installed copy (`~/Applications/announce/announce`) so the
+server keeps working across rebuilds:
 
 ```
-claude mcp add announce -s local -- "$PWD/target/release/announce" mcp
+claude mcp add announce -s local -- "$HOME/Applications/announce/announce" mcp
 ```
 
-Or point at the installed copy's absolute path, e.g.
-`claude mcp add announce -s local -- ~/Applications/announce/announce mcp`
-(expanded by your shell; substitute your actual home path if yours does not).
+(Your shell expands `$HOME` before claude sees it; substitute your absolute
+home path if yours does not. To register a dev build instead, point at
+`$PWD/target/release/announce` from the repo directory.)
 
-Check the setup any time with `announce doctor` (never prints key values).
+Check the setup any time with `~/Applications/announce/announce doctor`
+(never prints key values) — use the installed path, not bare `announce`,
+which only works if the binary is on your PATH.
 
 The running MCP server holds the old binary until restarted; the CLI picks up
 rebuilds immediately.
