@@ -1,0 +1,5 @@
+#!/bin/sh
+# Run announce under WSL: put the WSL stand-ins (afplay, powershell.exe) first
+# on PATH for this process only. Expects `announce` and `wsl-bin/` beside it.
+DIR=$(dirname "$(readlink -f "$0")")
+PATH="$DIR/wsl-bin:$PATH" SDL_AUDIODRIVER=pulseaudio exec "$DIR/announce" "$@"
