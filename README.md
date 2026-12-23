@@ -69,7 +69,7 @@ flowchart LR
   animated backgrounds: aurora, starfield, bubbles, crt, confetti, pulse-grid,
   plasma, sunburst, waves, embers), `profile` (themed HTML pages; mutually
   exclusive with `background`), `voice` (DashScope TTS), `voice_id`
-  (per-call voice id, e.g. `Serena` — does not turn speech on by itself,
+  (per-call voice id, e.g. `Emily` — does not turn speech on by itself,
   pair with `voice: true`), `song` (per-call background music from the
   song library — overrides the config song; an invalid song fails the call
   before any page opens).
@@ -85,9 +85,9 @@ opens (CLI exits non-zero; MCP returns an error) and the failure is reported
 after the page is up. The `danger` profile is the explicit exception: it
 opens at once and streams the speech when ready.
 
-**Keep spoken messages short.** The current speech model can reword longer
-messages instead of reading them verbatim: in testing, a 60-word message was
-reworded in 3 of 3 runs, while four short messages were read correctly.
+**Messages are read word for word.** In testing on 2026-12-23 the default
+speech model read a 60-word message exactly in 6 of 6 runs. The previous
+default, `qwen3-omni-flash`, reworded it in 3 of 3 runs.
 
 ## Profiles
 
@@ -177,8 +177,8 @@ claude mcp add announce -s user -- "$HOME/Applications/announce/announce-wsl" mc
 
 ```json
 {
-  "voice": "Cherry",
-  "model": "qwen3-omni-flash",
+  "voice": "Ava",
+  "model": "qwen-audio-3.1-tts-flash",
   "song": null,
   "song_library": "~/Music/announce-songs",
   "ding": true,
@@ -189,12 +189,15 @@ claude mcp add announce -s user -- "$HOME/Applications/announce/announce-wsl" mc
 }
 ```
 
-- `voice` — TTS voice id (default: `Cherry`). Verified voices for
-  `qwen3-omni-flash` (each confirmed by a live request on 2026-12-22, not
-  taken from the docs pages): `Cherry`, `Serena`, `Ethan`, `Chelsie`,
-  `Jennifer`, `Aiden`, `Ryan`, `Vivian`. Other ids are accepted with a
+- `voice` — TTS voice id (default: `Ava`). Verified voices for the default
+  model (each confirmed by a live request on 2026-12-23). American: `Ava`,
+  `Abby`, `Annie`, `Beth`, `Betty`, `Cally`, `Cindy`, `Donna`, `Andy`,
+  `Brian`, `David`. British: `Emily`, `Luna`, `Eric`, `Luca`. Announce adds
+  the `_v3.1` suffix the service expects. Other ids are accepted with a
   warning.
-- `model` — TTS model.
+- `model` — TTS model (default: `qwen-audio-3.1-tts-flash`). To keep the
+  previous model, set `qwen3-omni-flash` with one of its own voices, such as
+  `Cherry`; Alibaba lists it as retiring on 2027-03-01.
 - `song` — default background music (song library stem); applies only to
   announcements with text — never `stop`, `doctor` or `config`.
 - `song_library` — directory `song`/`--song` names resolve against (`~` is
@@ -214,7 +217,7 @@ resolution.
 ## CLI
 
 ```
-announce --text "hello there" --voice --voice-id Cherry
+announce --text "hello there" --voice --voice-id Ava
                              # celebration page, spoken text (per-call voice id;
                              # --voice-id alone does NOT turn speech on)
 announce --text "hello there"           # celebration page, silent

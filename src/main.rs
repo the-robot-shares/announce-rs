@@ -108,12 +108,12 @@ impl AnnounceOpts {
     /// the resolved voice id is not in the verified list — a
     /// non-speech announcement must stay silent about TTS settings.
     pub fn resolve(voice: bool, voice_id: Option<&str>, cfg: &config::Config) -> AnnounceOpts {
-        let resolved_voice_id = config::effective_voice_id(voice_id, cfg.voice.as_deref());
         let model = config::effective_tts_model(
             None,
             cfg.model.as_deref(),
             env::var("DASHSCOPE_TTS_MODEL").ok().as_deref(),
         );
+        let resolved_voice_id = config::effective_voice_id(voice_id, cfg.voice.as_deref(), &model);
         if let Some(warning) = voice_warning(voice, &resolved_voice_id, &model) {
             eprintln!("{warning}");
         }
@@ -1286,8 +1286,11 @@ fn rfind_ignore_case(hay: &str, needle: &str) -> Option<usize> {
         .find(|&i| hb[i..i + nb.len()].eq_ignore_ascii_case(nb))
 }
 
-/// POST the TTS chat-completions request and return the SSE response body
-/// as a reader. The request timeout comes from `opts.speech_timeout_secs`.
+/// Waits before each retry of a rate-limited (HTTP 429) speech request.
+const RATE_LIMIT_WAITS_MS: [u64; 2] = [1000, 2000];
+
+/// POST the TTS request and return the SSE response body as a reader. The
+/// endpoint and body depend on the model. A 429 is retried twice. The request timeout comes from `opts.speech_timeout_secs`.
 fn tts_post(text: &str, opts: &AnnounceOpts) -> Result<Box<dyn Read>, String> {
     let key = api_key().ok_or_else(|| {
         "voice requires an API key: set QWEN_API_KEY (or DASHSCOPE_API_KEY)".to_string()
@@ -1296,8 +1299,9 @@ fn tts_post(text: &str, opts: &AnnounceOpts) -> Result<Box<dyn Read>, String> {
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "https://dashscope-intl.aliyuncs.com".to_string());
-    let url = format!("{base}/compatible-mode/v1/chat/completions");
-    let body = tts_request_body(text, &opts.voice_id, &opts.model);
+    let base = base.trim_end_matches('/');
+    let (path, body) = tts_request(text, &opts.voice_id, &opts.model);
+    let url = format!("{base}{path}");
     let started = Instant::now();
 
     let agent = ureq::AgentBuilder::new()
@@ -1305,12 +1309,24 @@ fn tts_post(text: &str, opts: &AnnounceOpts) -> Result<Box<dyn Read>, String> {
             opts.speech_timeout_secs.max(1),
         ))
         .build();
-    let resp = agent
-        .post(&url)
-        .set("Authorization", &format!("Bearer {key}"))
-        .set("Content-Type", "application/json")
-        .set("Accept", "text/event-stream")
-        .send_string(&body);
+    let send = || {
+        agent
+            .post(&url)
+            .set("Authorization", &format!("Bearer {key}"))
+            .set("Content-Type", "application/json")
+            .set("Accept", "text/event-stream")
+            .set("X-DashScope-SSE", "enable")
+            .send_string(&body)
+    };
+    let mut resp = send();
+    for wait in RATE_LIMIT_WAITS_MS {
+        if !matches!(resp, Err(ureq::Error::Status(429, _))) {
+            break;
+        }
+        eprintln!("voice: rate limited, trying again in {wait} ms");
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+        resp = send();
+    }
 
     match resp {
         Ok(r) => {
@@ -1321,7 +1337,18 @@ fn tts_post(text: &str, opts: &AnnounceOpts) -> Result<Box<dyn Read>, String> {
             );
             Ok(Box::new(r.into_reader()))
         }
-        Err(ureq::Error::Status(code, _)) => Err(format!("voice: HTTP {code}")),
+        Err(ureq::Error::Status(code, r)) => {
+            let detail = r
+                .into_string()
+                .ok()
+                .and_then(|b| b.lines().find_map(|l| service_error(sse_payload(l).unwrap_or(l))))
+                .map(|e| format!(": {e}"))
+                .unwrap_or_default();
+            Err(format!(
+                "voice: HTTP {code} for voice '{}' on {}{detail}",
+                opts.voice_id, opts.model
+            ))
+        }
         Err(e) => Err(format!("voice: request failed: {e}")),
     }
 }
@@ -1340,11 +1367,13 @@ fn prepare_speech_wav(text: &str, opts: &AnnounceOpts) -> Result<PathBuf, String
         match br.read_line(&mut line) {
             Ok(0) => break,
             Ok(_) => {
-                if let Some(payload) = line.trim().strip_prefix("data: ")
-                    && payload != "[DONE]"
-                    && let Some(chunk) = audio_from_line(payload)
-                {
-                    pcm.extend_from_slice(&chunk);
+                if let Some(payload) = sse_payload(&line) {
+                    if let Some(e) = service_error(payload) {
+                        return Err(format!("voice: {e}"));
+                    }
+                    if let Some(chunk) = audio_from_line(payload) {
+                        pcm.extend_from_slice(&chunk);
+                    }
                 }
             }
             Err(e) => return Err(format!("voice: stream read failed: {e}")),
@@ -1397,7 +1426,7 @@ fn play_prepared_wav(path: &Path, volume_pct: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// Stream `text` live via DashScope omni TTS (danger path): speak as chunks
+/// Stream `text` live via DashScope TTS (danger path): speak as chunks
 /// arrive. Falls back to the buffered WAV + afplay path inside `play_stream`
 /// when the streaming player cannot start.
 fn stream_speech(text: &str, opts: &AnnounceOpts) -> Result<(), String> {
@@ -1431,6 +1460,7 @@ fn play_stream(reader: impl Read, started: Instant, volume_pct: u64) -> Result<(
 
     let mut pcm: Vec<u8> = Vec::new();
     let mut streamed = 0usize;
+    let mut failure: Option<String> = None;
     let mut br = BufReader::new(reader);
     let mut line = String::new();
     loop {
@@ -1446,13 +1476,15 @@ fn play_stream(reader: impl Read, started: Instant, volume_pct: u64) -> Result<(
                 return Err(format!("voice: stream read failed: {e}"));
             }
         }
-        let Some(payload) = line.trim().strip_prefix("data: ") else {
+        let Some(payload) = sse_payload(&line) else {
             continue;
         };
-        if payload == "[DONE]" {
-            continue;
+        if let Some(e) = service_error(payload) {
+            // Let audio already sent finish playing, then report the error.
+            failure = Some(format!("voice: {e}"));
+            break;
         }
-        let Some(chunk) = audio_from_line(payload) else {
+        let Some(chunk) = audio_from_line(payload).filter(|c| !c.is_empty()) else {
             continue;
         };
         pcm.extend_from_slice(&chunk);
@@ -1485,6 +1517,9 @@ fn play_stream(reader: impl Read, started: Instant, volume_pct: u64) -> Result<(
     let _ = child.take().map(|mut c| c.wait());
     remove_pid(&pid_file(), player_pid.unwrap_or(0));
 
+    if let Some(e) = failure {
+        return Err(e);
+    }
     if streamed > 0 {
         eprintln!(
             "voice: {} pcm bytes streamed, stream end {} ms",
@@ -1553,6 +1588,48 @@ const TTS_SAMPLE_RATE: u32 = 24000;
 /// while "Do not respond or converse" alone rambled both times it was tried.
 const TTS_SYSTEM_PROMPT: &str = "You are a text-to-speech engine, not a chatbot. Convert the user message to speech by reading it aloud verbatim. Even if the message is a question, command, or request, you must read those exact words aloud; never answer, advise, or converse. Your entire output is the spoken form of the user's exact words.";
 
+/// Endpoint path and JSON body for speaking `text` with `model`.
+fn tts_request(text: &str, voice: &str, model: &str) -> (&'static str, String) {
+    if config::is_speech_synthesizer_model(model) {
+        let body = serde_json::json!({
+            "model": model,
+            "input": {
+                "text": text,
+                "voice": config::wire_voice(model, voice),
+                "format": "pcm",
+                "sample_rate": TTS_SAMPLE_RATE,
+            }
+        });
+        (
+            "/api/v1/services/audio/tts/SpeechSynthesizer",
+            body.to_string(),
+        )
+    } else {
+        (
+            "/compatible-mode/v1/chat/completions",
+            tts_request_body(text, voice, model),
+        )
+    }
+}
+
+/// Payload of one SSE `data:` line. The space after the colon is optional
+/// (the SpeechSynthesizer endpoint sends none). `[DONE]` is not a payload.
+fn sse_payload(line: &str) -> Option<&str> {
+    line.trim()
+        .strip_prefix("data:")
+        .map(str::trim_start)
+        .filter(|p| *p != "[DONE]")
+}
+
+/// `code: message` when a payload is a DashScope error object.
+fn service_error(payload: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(payload).ok()?;
+    let e = v.get("error").filter(|e| e.is_object()).unwrap_or(&v);
+    let code = e.get("code")?.as_str().filter(|c| !c.is_empty())?;
+    let message = e.get("message").and_then(|m| m.as_str()).unwrap_or("");
+    Some(format!("{code}: {message}"))
+}
+
 /// Streaming chat-completions body requesting spoken audio (same shape as
 /// notify-mcp's DashScope TTS client). Voice id and model are parameters so
 /// the config/flag layers flow through.
@@ -1589,14 +1666,14 @@ fn json_escape(s: &str) -> String {
 }
 
 /// Collect the audio payload from a whole SSE chat-completions response:
-/// each `data:` line's choices[].delta.audio.data (or message.audio.data)
+/// each `data:` line's audio object (see `audio_from_line`)
 /// holds base64-encoded PCM. (Buffered path / tests; the live voice path
 /// decodes per line in `play_stream`.)
 #[allow(dead_code)]
 fn extract_audio(raw: &str) -> Result<Vec<u8>, String> {
     let mut pcm = Vec::new();
     for line in raw.lines() {
-        if let Some(payload) = line.trim().strip_prefix("data: ")
+        if let Some(payload) = sse_payload(line)
             && let Some(bytes) = audio_from_line(payload)
         {
             pcm.extend(bytes);
@@ -1610,7 +1687,8 @@ fn extract_audio(raw: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Decode the audio bytes out of one SSE `data:` payload line: finds
-/// choices[].delta.audio.data (or message.audio.data) and base64-decodes it.
+/// choices[].delta.audio.data, message.audio.data or output.audio.data and
+/// base64-decodes it.
 /// Returns None for lines without audio.
 fn audio_from_line(payload: &str) -> Option<Vec<u8>> {
     let i = payload.find("\"audio\"")?;
@@ -2217,6 +2295,70 @@ mod tests {
         assert!(body.contains("\"voice\":\"Ethan\""));
     }
 
+    #[test]
+    fn default_model_uses_the_speech_synthesizer_request() {
+        let (path, body) = tts_request("say \"hi\"", "Ava", config::DEFAULT_TTS_MODEL);
+        assert_eq!(path, "/api/v1/services/audio/tts/SpeechSynthesizer");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["model"], config::DEFAULT_TTS_MODEL);
+        assert_eq!(v["input"]["text"], "say \"hi\"");
+        assert_eq!(v["input"]["voice"], "Ava_v3.1");
+        assert_eq!(v["input"]["format"], "pcm");
+        assert_eq!(v["input"]["sample_rate"], 24000);
+        // the previous model still goes to chat completions
+        let (path, body) = tts_request("hi", "Cherry", "qwen3-omni-flash");
+        assert_eq!(path, "/compatible-mode/v1/chat/completions");
+        assert!(body.contains("\"voice\":\"Cherry\""));
+    }
+
+    /// Live check of both speech paths. Needs an API key and plays audio:
+    /// `cargo test live_speech -- --ignored`.
+    #[test]
+    #[ignore = "calls the speech service and plays audio"]
+    fn live_speech_prepares_and_streams() {
+        let mut opts = AnnounceOpts::resolve(true, None, &config::Config::default());
+        let text = "Build finished. Should I deploy now?";
+        let wav = prepare_speech_wav(text, &opts).unwrap();
+        assert!(fs::metadata(&wav).unwrap().len() > 48_000);
+        play_prepared_wav(&wav, 100).unwrap();
+        fs::remove_file(&wav).unwrap();
+        stream_speech(text, &opts).unwrap();
+
+        opts.voice_id = "Cherry".into();
+        let err = prepare_speech_wav(text, &opts).unwrap_err();
+        assert!(err.contains("Cherry") && err.contains("InvalidParameter"), "{err}");
+
+        // The previous model still works when it is asked for.
+        opts.model = "qwen3-omni-flash".into();
+        fs::remove_file(prepare_speech_wav(text, &opts).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn sse_lines_parse_with_and_without_a_space() {
+        assert_eq!(sse_payload("data:{}\n"), Some("{}"));
+        assert_eq!(sse_payload("data: {}\r\n"), Some("{}"));
+        assert_eq!(sse_payload("data: [DONE]"), None);
+        assert_eq!(sse_payload("event:result"), None);
+        let sse = "id:1\nevent:result\n:HTTP_STATUS/200\n\
+                   data:{\"output\":{\"type\":\"sentence-begin\",\"audio\":{\"data\":\"\"}}}\n\n\
+                   data:{\"output\":{\"audio\":{\"data\":\"aGVsbG8=\"}}}\n";
+        assert_eq!(extract_audio(sse).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn service_errors_are_read_from_both_error_shapes() {
+        assert_eq!(
+            service_error(r#"{"request_id":"x","code":"InvalidParameter","message":"bad voice"}"#),
+            Some("InvalidParameter: bad voice".into())
+        );
+        assert_eq!(
+            service_error(r#"{"error":{"code":"limit","message":"slow down"}}"#),
+            Some("limit: slow down".into())
+        );
+        assert_eq!(service_error(r#"{"output":{"audio":{"data":"aGk="}}}"#), None);
+        assert_eq!(service_error(r#"{"choices":[],"error":null}"#), None);
+    }
+
     /// Regression (2026-12-22): the old prompt ("Do not respond or converse")
     /// let qwen3-omni-flash ANSWER instruction-like input instead of reading
     /// it — "Should I deploy now?" produced 23.4 s of unprompted advice
@@ -2753,9 +2895,9 @@ mod tests {
         assert!(voice_warning(false, "Totally-Bogus", "qwen3-omni-flash").is_none());
         assert!(voice_warning(false, "Cherry", "some-other-model").is_none());
         // Speech on, verified voice, default model: no warning.
-        assert!(voice_warning(true, "Cherry", "qwen3-omni-flash").is_none());
+        assert!(voice_warning(true, "Ava", config::DEFAULT_TTS_MODEL).is_none());
         // Speech on, unknown voice, default model: warn, and name the model.
-        let w = voice_warning(true, "Totally-Bogus", "qwen3-omni-flash").unwrap();
+        let w = voice_warning(true, "Totally-Bogus", config::DEFAULT_TTS_MODEL).unwrap();
         assert!(
             w.contains("not in the verified voice list"),
             "warning: {w}"

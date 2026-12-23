@@ -12,19 +12,39 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-pub const DEFAULT_TTS_MODEL: &str = "qwen3-omni-flash";
-pub const DEFAULT_TTS_VOICE: &str = "Cherry";
+pub const DEFAULT_TTS_MODEL: &str = "qwen-audio-3.1-tts-flash";
+pub const DEFAULT_TTS_VOICE: &str = "Ava";
 
-/// Voice ids verified for the default model (`qwen3-omni-flash`).
-/// Each entry was confirmed by a live TTS request against the endpoint on
-/// 2026-12-22 — the list is NOT taken from the Alibaba Model Studio
-/// documentation pages (https://www.alibabacloud.com/help/en/model-studio/qwen-omni-turbo),
-/// which as of 2026-12 publish voice tables only for the newer qwen3.8-omni
-/// realtime models that do not apply here. `Cherry` is the default.
-/// Unlisted ids are still accepted, with a stderr warning.
-pub const KNOWN_VOICES: [&str; 8] = [
-    "Cherry", "Serena", "Ethan", "Chelsie", "Jennifer", "Aiden", "Ryan", "Vivian",
+/// Default voice for models outside the Qwen-Audio-TTS family (the previous
+/// default model, `qwen3-omni-flash`, does not have `Ava`).
+const LEGACY_TTS_VOICE: &str = "Cherry";
+
+/// English voices of the default model, each confirmed by a live request on
+/// 2026-12-23. The API wants a `_v3.1` suffix; `wire_voice` adds it, so
+/// people can write plain names. Unlisted ids are still accepted, with a
+/// stderr warning.
+pub const KNOWN_VOICES: [&str; 15] = [
+    "Ava", "Abby", "Annie", "Beth", "Betty", "Cally", "Cindy", "Donna", "Andy", "Brian", "David",
+    "Emily", "Luna", "Eric", "Luca",
 ];
+const VOICE_SUFFIX: &str = "_v3.1";
+
+/// True for the Qwen-Audio-TTS models, which use the SpeechSynthesizer
+/// endpoint. Every other model uses the chat-completions endpoint.
+pub fn is_speech_synthesizer_model(model: &str) -> bool {
+    model.starts_with("qwen-audio-")
+        && (model.contains("-tts-flash") || model.contains("-tts-plus"))
+}
+
+/// The voice id to send: for the default model a known name, in any case and
+/// with or without the suffix, becomes the exact API id. Anything else passes
+/// through unchanged.
+pub fn wire_voice(model: &str, id: &str) -> String {
+    match known_voice(id) {
+        Some(v) if model == DEFAULT_TTS_MODEL => format!("{v}{VOICE_SUFFIX}"),
+        _ => id.to_string(),
+    }
+}
 
 /// Parsed config file. Missing keys (or a missing file) fall back to today's
 /// defaults; only `ding` has a non-None default (`true`).
@@ -334,10 +354,11 @@ pub fn effective_tts_model(
         .unwrap_or_else(|| DEFAULT_TTS_MODEL.to_string())
 }
 
-/// Effective voice id: CLI/MCP param, then config `voice`, then the default.
+/// Effective voice id: CLI/MCP param, then config `voice`, then the default
+/// for `model`.
 /// Values are trimmed; empty/whitespace values count as unset and fall
 /// through (an empty voice id would produce an invalid TTS request).
-pub fn effective_voice_id(cli: Option<&str>, cfg_voice: Option<&str>) -> String {
+pub fn effective_voice_id(cli: Option<&str>, cfg_voice: Option<&str>, model: &str) -> String {
     for candidate in [cli, cfg_voice] {
         if let Some(v) = candidate.map(str::trim)
             && !v.is_empty()
@@ -345,12 +366,24 @@ pub fn effective_voice_id(cli: Option<&str>, cfg_voice: Option<&str>) -> String 
             return v.to_string();
         }
     }
-    DEFAULT_TTS_VOICE.to_string()
+    if is_speech_synthesizer_model(model) {
+        DEFAULT_TTS_VOICE.to_string()
+    } else {
+        LEGACY_TTS_VOICE.to_string()
+    }
 }
 
 /// True when `id` is in the verified voice list for the default model.
 pub fn is_known_voice(id: &str) -> bool {
-    KNOWN_VOICES.iter().any(|v| v.eq_ignore_ascii_case(id))
+    known_voice(id).is_some()
+}
+
+fn known_voice(id: &str) -> Option<&'static str> {
+    let name = id.strip_suffix(VOICE_SUFFIX).unwrap_or(id);
+    KNOWN_VOICES
+        .iter()
+        .find(|v| v.eq_ignore_ascii_case(name))
+        .copied()
 }
 
 #[cfg(test)]
@@ -524,7 +557,7 @@ mod tests {
 
     #[test]
     fn model_resolution_precedence_cli_env_config_default() {
-        assert_eq!(effective_tts_model(None, None, None), "qwen3-omni-flash");
+        assert_eq!(effective_tts_model(None, None, None), DEFAULT_TTS_MODEL);
         assert_eq!(
             effective_tts_model(Some("m-cli"), Some("m-cfg"), Some("m-env")),
             "m-cli"
@@ -543,19 +576,42 @@ mod tests {
 
     #[test]
     fn voice_resolution_and_known_list() {
-        assert_eq!(effective_voice_id(None, None), "Cherry");
-        assert_eq!(effective_voice_id(Some("Ethan"), Some("Cherry")), "Ethan");
-        assert_eq!(effective_voice_id(None, Some("Ethan")), "Ethan");
-        assert!(is_known_voice("cherry"));
-        assert!(!is_known_voice("Tina"));
+        let voice = |cli, cfg| effective_voice_id(cli, cfg, DEFAULT_TTS_MODEL);
+        assert_eq!(voice(None, None), "Ava");
+        assert_eq!(voice(Some("Emily"), Some("Ava")), "Emily");
+        assert_eq!(voice(None, Some("Emily")), "Emily");
+        assert!(is_known_voice("ava"));
+        assert!(is_known_voice("Ava_v3.1"));
+        assert!(!is_known_voice("Cherry"));
         // whitespace voice ids are trimmed, not passed through verbatim
-        assert_eq!(effective_voice_id(Some("  Ethan  "), None), "Ethan");
+        assert_eq!(voice(Some("  Emily  "), None), "Emily");
         // Regression (PR #1): an empty/blank voice id must count as unset and
         // fall through — it used to override the default with an invalid
         // empty TTS voice.
-        assert_eq!(effective_voice_id(Some("   "), Some("Cherry")), "Cherry");
-        assert_eq!(effective_voice_id(Some(""), None), "Cherry");
-        assert_eq!(effective_voice_id(None, Some(" ")), "Cherry");
+        assert_eq!(voice(Some("   "), Some("Emily")), "Emily");
+        assert_eq!(voice(Some(""), None), "Ava");
+        assert_eq!(voice(None, Some(" ")), "Ava");
+        // A config that pins the previous model keeps that model's voice.
+        assert_eq!(effective_voice_id(None, None, "qwen3-omni-flash"), "Cherry");
+    }
+
+    #[test]
+    fn wire_voice_adds_the_suffix_only_for_known_default_model_voices() {
+        for id in ["Ava", "ava", "Ava_v3.1"] {
+            assert_eq!(wire_voice(DEFAULT_TTS_MODEL, id), "Ava_v3.1");
+        }
+        assert_eq!(wire_voice(DEFAULT_TTS_MODEL, "longanhuan_v3.1"), "longanhuan_v3.1");
+        assert_eq!(wire_voice("qwen3-omni-flash", "Cherry"), "Cherry");
+        assert_eq!(wire_voice("qwen-audio-3.1-tts-plus", "Ava"), "Ava");
+    }
+
+    #[test]
+    fn speech_synthesizer_models_are_recognised() {
+        assert!(is_speech_synthesizer_model(DEFAULT_TTS_MODEL));
+        assert!(is_speech_synthesizer_model("qwen-audio-3.1-tts-plus"));
+        for other in ["qwen3-omni-flash", "qwen3-tts-flash", "qwen-audio-3.1-tts-next"] {
+            assert!(!is_speech_synthesizer_model(other), "{other}");
+        }
     }
 
     #[test]
