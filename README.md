@@ -4,6 +4,25 @@ MCP server that pops a themed announcement page in the browser — with an
 optional TTS voice and a ding on every open. Portable: all theme pages and
 the ding sound ship in the repo; no personal paths, no sidecar installs.
 
+![The celebration page: fireworks behind the message "All tests passed"](docs/images/celebration.png)
+
+Use it to let an AI agent (or a script) get your attention: "the build
+failed", "the deploy is live", "I need a decision". Your message fills a
+full-screen page you can read from across the room.
+
+## Quick start
+
+```
+git clone https://github.com/the-robot-shares/announce-rs.git
+cd announce-rs
+cargo build --release
+./target/release/announce --text "Hello from announce"
+```
+
+That opens a page and plays the ding. Speech needs an API key; see
+Requirements. To install it for Claude Code, see Build & install and MCP
+registration.
+
 ## Requirements
 
 - **macOS** — playback uses `afplay` and page opens use `open`.
@@ -16,6 +35,32 @@ the ding sound ship in the repo; no personal paths, no sidecar installs.
   announce anything you wouldn't send there.
 - Optional background songs: .mp3 files in a song library directory
   (default `~/Music/announce-songs`, configurable — see Config).
+
+## How it works
+
+```mermaid
+flowchart LR
+    A["AI agent"] -->|"MCP: announce"| S["announce"]
+    B["Terminal or script"] -->|"CLI: --text"| S
+    S --> V{"Speech on?"}
+    V -->|"yes"| T["Fetch the full voice-over first"]
+    V -->|"no"| P["Play the ding, open the page"]
+    T --> P
+    P --> Q["Play the song and speech, if any"]
+```
+
+1. **One program, two ways in.** `announce mcp` is a stdio MCP server that an
+   AI client starts. The same binary is a normal command-line tool.
+2. **It builds the page.** Your text is HTML-escaped and put into a themed
+   page. The pages are embedded in the binary, so there is nothing else to
+   install.
+3. **It opens your default browser.** Profile pages read the message from the
+   URL fragment. Some openers drop fragments on `file://` URLs, so announce
+   opens a small redirect page and the browser follows it.
+4. **It plays sound itself.** Browsers block pages from playing audio on their
+   own, so the ding, songs and speech come from announce, not from the page.
+5. **`stop` ends playback.** Every player it starts is recorded, so `stop`
+   can end those and nothing else.
 
 ## Tools
 
@@ -49,12 +94,30 @@ reworded in 3 of 3 runs, while four short messages were read correctly.
 `split-flap`, `melt` — full HTML pages embedded in the binary from
 `assets/pages/`, so a fresh clone works out of the box. If a page of the
 same name exists in `~/Downloads/html-message-pages/`, that file wins —
-drop customized pages there to override the built-ins.
+drop customized pages there to override the built-ins. An old copy left there
+also hides fixes to the built-in page, so remove it when you no longer need it.
+
+![All seven profiles: danger, celebration, bubbles, hourglass, clock, split-flap and melt](docs/images/profiles.png)
+
+`danger` is for things that need you now:
+
+![The danger page: red glow and flames around the message "Build failed"](docs/images/danger.png)
+
 All theme pages are **fully rendered** (pure CSS/SVG, no raster art) and share
 one byte-identical text contract: announce opens a redirect carrying
 `#banner-text=<text>` (macOS `open` drops query strings on file:// URLs) and
 the page's script renders it into `#banner`. Keep that script block
 byte-identical across pages when theming new ones.
+
+## Backgrounds
+
+With `background` set, the celebration page gets one of ten animated CSS
+backgrounds. Fireworks still play on top. Use a name or a number from 1 to 10:
+
+![The ten backgrounds: aurora, starfield, bubbles, crt, confetti, pulse-grid, plasma, sunburst, waves and embers](docs/images/backgrounds.png)
+
+When your system asks for reduced motion, the backgrounds and every profile
+except `celebration` stop animating. The fireworks do not honor that setting yet.
 
 ## Sound
 
@@ -149,6 +212,16 @@ WAV, the ding and songs. `ffmpeg`/`ffplay` on PATH is needed only for the
 
 Without a TTY, bare `announce config` prints the current config and exits.
 Writes are atomic (temp file + rename) and preserve unknown keys.
+
+## Helper script
+
+`tools/celebrate-ping` shows the celebration or danger page with Python 3
+alone, without building announce. It is for macOS and has no sound or speech:
+
+```
+tools/celebrate-ping "All green" "93 probes, 0 alerts"
+tools/celebrate-ping --danger "Site down" "5xx on /login"
+```
 
 ## MCP registration
 

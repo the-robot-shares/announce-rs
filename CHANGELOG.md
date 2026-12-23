@@ -1,5 +1,9 @@
 # CHANGELOG
 
+## 2026-12-23
+
+README explains how announce works, with a quick start, a diagram and screenshots of all seven profiles and ten backgrounds (`docs/images/`). `tools/celebrate-ping` added: opens the celebration or danger page with Python alone.
+
 ## 2026-12-22
 
 MIT license added (LICENSE file, `license = "MIT"` in Cargo.toml, README License section). `KNOWN_VOICES` extended from `Cherry` to the 8 voices verified live against qwen3-omni-flash on 2026-12-22 (Cherry, Serena, Ethan, Chelsie, Jennifer, Aiden, Ryan, Vivian) — the list is verified by live request, not taken from the documentation pages, so voice warnings, config-menu labels, README and the MCP `voice_id` description now say "verified" instead of "documented". README states the speech-model limitation: longer messages can be reworded (a 60-word message was reworded in 3 of 3 test runs; four short messages read correctly), so keep spoken messages short.
