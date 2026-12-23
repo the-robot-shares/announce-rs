@@ -7,7 +7,7 @@
 //! Secret values are never printed; env vars are reported by presence only.
 //!
 //!   1. Speech key     QWEN_API_KEY or DASHSCOPE_API_KEY is set (presence only).
-//!   2. Speech model   DASHSCOPE_TTS_MODEL, default `qwen3-omni-flash`, is named
+//!   2. Speech model   DASHSCOPE_TTS_MODEL, default `qwen-audio-3.1-tts-flash`, is named
 //!      (the model name is printed; it is not secret).
 //!   3. Speech endpoint  HTTP GET {base}/compatible-mode/v1/models with bearer
 //!      auth, base = DASHSCOPE_BASE_URL or
