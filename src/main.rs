@@ -1341,7 +1341,7 @@ fn tts_post(text: &str, opts: &AnnounceOpts) -> Result<Box<dyn Read>, String> {
             let detail = r
                 .into_string()
                 .ok()
-                .and_then(|b| b.lines().find_map(|l| service_error(sse_payload(l).unwrap_or(l))))
+                .and_then(|b| error_detail(&b))
                 .map(|e| format!(": {e}"))
                 .unwrap_or_default();
             Err(format!(
@@ -1619,6 +1619,12 @@ fn sse_payload(line: &str) -> Option<&str> {
         .strip_prefix("data:")
         .map(str::trim_start)
         .filter(|p| *p != "[DONE]")
+}
+
+/// Service message from an HTTP error body, which is either one JSON object
+/// (possibly over several lines) or an SSE event with a `data:` line.
+fn error_detail(body: &str) -> Option<String> {
+    service_error(body).or_else(|| body.lines().filter_map(sse_payload).find_map(service_error))
 }
 
 /// `code: message` when a payload is a DashScope error object.
@@ -2328,7 +2334,13 @@ mod tests {
         let err = prepare_speech_wav(text, &opts).unwrap_err();
         assert!(err.contains("Cherry") && err.contains("InvalidParameter"), "{err}");
 
+        // The plus model works with its own default voice.
+        opts.model = "qwen-audio-3.1-tts-plus".into();
+        opts.voice_id = config::effective_voice_id(None, None, &opts.model);
+        fs::remove_file(prepare_speech_wav(text, &opts).unwrap()).unwrap();
+
         // The previous model still works when it is asked for.
+        opts.voice_id = "Cherry".into();
         opts.model = "qwen3-omni-flash".into();
         fs::remove_file(prepare_speech_wav(text, &opts).unwrap()).unwrap();
     }
@@ -2357,6 +2369,13 @@ mod tests {
         );
         assert_eq!(service_error(r#"{"output":{"audio":{"data":"aGk="}}}"#), None);
         assert_eq!(service_error(r#"{"choices":[],"error":null}"#), None);
+        // HTTP error bodies: an SSE event, or JSON spread over lines
+        for body in [
+            "id:1\nevent:result\n:HTTP_STATUS/400\ndata:{\"code\":\"Bad\",\"message\":\"voice\"}\n",
+            "{\n  \"code\": \"Bad\",\n  \"message\": \"voice\"\n}",
+        ] {
+            assert_eq!(error_detail(body), Some("Bad: voice".into()));
+        }
     }
 
     /// Regression (2026-12-22): the old prompt ("Do not respond or converse")

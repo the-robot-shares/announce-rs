@@ -36,6 +36,17 @@ pub fn is_speech_synthesizer_model(model: &str) -> bool {
         && (model.contains("-tts-flash") || model.contains("-tts-plus"))
 }
 
+/// The voice to use when none is chosen. Each model family has its own voices.
+fn default_voice(model: &str) -> &'static str {
+    if model.starts_with("qwen-audio-3.1-tts-plus") {
+        "longanhuan_v3.1"
+    } else if is_speech_synthesizer_model(model) {
+        DEFAULT_TTS_VOICE
+    } else {
+        LEGACY_TTS_VOICE
+    }
+}
+
 /// The voice id to send: for the default model a known name, in any case and
 /// with or without the suffix, becomes the exact API id. Anything else passes
 /// through unchanged.
@@ -366,11 +377,7 @@ pub fn effective_voice_id(cli: Option<&str>, cfg_voice: Option<&str>, model: &st
             return v.to_string();
         }
     }
-    if is_speech_synthesizer_model(model) {
-        DEFAULT_TTS_VOICE.to_string()
-    } else {
-        LEGACY_TTS_VOICE.to_string()
-    }
+    default_voice(model).to_string()
 }
 
 /// True when `id` is in the verified voice list for the default model.
@@ -593,6 +600,11 @@ mod tests {
         assert_eq!(voice(None, Some(" ")), "Ava");
         // A config that pins the previous model keeps that model's voice.
         assert_eq!(effective_voice_id(None, None, "qwen3-omni-flash"), "Cherry");
+        // The plus model has no Ava, so it gets one of its own voices.
+        assert_eq!(
+            effective_voice_id(None, None, "qwen-audio-3.1-tts-plus"),
+            "longanhuan_v3.1"
+        );
     }
 
     #[test]
