@@ -10,7 +10,7 @@ the browser itself follows the redirect, so the fragment survives.
 Usage: celebrate-ping [--danger] "banner text" ["sub text"]
   --danger   fire/alarm page (danger.html) for incidents instead of fireworks
 """
-import html, os, subprocess, sys, tempfile, urllib.parse
+import html, json, os, subprocess, sys, tempfile, urllib.parse
 
 args = [a for a in sys.argv[1:] if a != "--danger"]
 danger = "--danger" in sys.argv[1:]
@@ -21,16 +21,19 @@ here = os.path.dirname(os.path.abspath(__file__))
 path = os.path.join(here, page)
 if not os.path.exists(path):
     path = os.path.normpath(os.path.join(here, "..", "assets", "pages", page))
+if not os.path.exists(path):
+    sys.exit(f"celebrate-ping: cannot find {page} (looked next to this script and in ../assets/pages)")
 target = "file://" + urllib.parse.quote(path)
 params = {"banner-text": banner}
 if sub:
     params["sub-text"] = sub
 url = target + "#" + urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
 
-wrapper = os.path.join(tempfile.gettempdir(), "celebrate-ping.html")
-with open(wrapper, "w") as f:
+fd, wrapper = tempfile.mkstemp(prefix="celebrate-ping-", suffix=".html")
+with os.fdopen(fd, "w") as f:
     f.write('<!doctype html><meta charset="utf-8"><title>celebrate</title>'
             f'<meta http-equiv="refresh" content="0;url={html.escape(url, quote=True)}">'
-            f'<script>location.replace({url!r});</script>')
-subprocess.run(["open", wrapper])
+            f'<script>location.replace({json.dumps(url)});</script>')
+if subprocess.run(["open", wrapper]).returncode != 0:
+    sys.exit("celebrate-ping: could not open the browser")
 print("opened:", url)

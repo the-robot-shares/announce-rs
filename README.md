@@ -25,7 +25,8 @@ registration.
 
 ## Requirements
 
-- **macOS** — playback uses `afplay` and page opens use `open`.
+- **macOS** — playback uses `afplay` and page opens use `open`. **WSL2** works
+  too, through small stand-ins; see Linux (WSL2).
 - **Rust** (cargo) to build.
 - **ffmpeg/ffplay** on your PATH for streamed speech (the `danger` profile
   streams voice live; everything else buffers via `afplay`).
@@ -140,6 +141,34 @@ codesign --force --sign - ~/Applications/announce/announce
 
 The `rm` before `cp` matters: an in-place overwrite of the running binary
 leaves a stale code signature and macOS SIGKILLs (exit 137) the next launch.
+
+## Linux (WSL2)
+
+announce calls macOS `afplay` and opens pages with the system opener. Under
+WSL2, two stand-ins in `scripts/wsl/` cover both, for the announce process
+only; the Rust code is unchanged.
+
+```
+sudo apt install cargo ffmpeg
+cargo build --release
+mkdir -p ~/Applications/announce/wsl-bin
+cp target/release/announce scripts/wsl/announce-wsl ~/Applications/announce/
+cp scripts/wsl/wsl-bin/* ~/Applications/announce/wsl-bin/
+claude mcp add announce -s user -- "$HOME/Applications/announce/announce-wsl" mcp
+```
+
+- **Pages:** `wsl-bin/powershell.exe` copies each page into the Windows temp
+  folder (`announce\`), rewrites its local links, and opens it in the Windows
+  default browser with the real PowerShell.
+- **Ding, songs, speech WAV:** `wsl-bin/afplay` plays them with `ffplay`
+  through WSLg audio. Live (streamed) speech calls `ffplay` directly.
+- **Needs:** WSL2 with Windows interop and WSLg. Native Linux (without
+  Windows) and native Windows are not supported by these scripts.
+- **Tested:** `cargo test`, a text page, a themed profile, the ding and
+  `stop` on WSL2 (Ubuntu 26.04, aarch64). Speech and songs are not tested.
+
+![danger page on WSL2](docs/images/wsl2-danger.png)
+![bubbles page on WSL2](docs/images/wsl2-bubbles.png)
 
 ## Config
 
