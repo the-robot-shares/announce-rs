@@ -160,6 +160,7 @@ fn voice_warning(voice: bool, voice_id: &str, model: &str) -> Option<String> {
 /// optional injected background) or a built-in profile page.
 #[derive(Debug, Clone, Copy)]
 pub enum PageTarget<'a> {
+    /// `background` is resolved CSS (`backgrounds::resolve`), not a name.
     Celebrate { background: Option<&'a str> },
     Profile { name: &'a str },
 }

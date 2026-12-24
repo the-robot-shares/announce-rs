@@ -259,7 +259,15 @@ fn announce_with_config(
 ) -> Value {
     let text = args.get("text").and_then(Value::as_str).unwrap_or_default();
     let voice = args.get("voice").and_then(Value::as_bool).unwrap_or(false);
-    let background = args.get("background").and_then(Value::as_str);
+    // The page needs the background's CSS, not its name. A bad name fails the
+    // call before anything opens.
+    let background = match args.get("background").and_then(Value::as_str) {
+        Some(spec) => match crate::backgrounds::resolve(spec) {
+            Ok(css) => Some(css),
+            Err(e) => return tool_error(e),
+        },
+        None => None,
+    };
     let profile = args.get("profile").and_then(Value::as_str);
     let voice_id = args.get("voice_id").and_then(Value::as_str);
     let song_param = args.get("song").and_then(Value::as_str);
@@ -596,5 +604,73 @@ mod profile_tests {
         )
         .unwrap();
         assert_eq!(reply["error"]["code"], -32602);
+    }
+
+    /// Records the background each page was asked to show; opens nothing.
+    #[derive(Default)]
+    struct PageRecorder {
+        backgrounds: Vec<Option<String>>,
+    }
+    impl crate::Effects for PageRecorder {
+        fn page_url(
+            &mut self,
+            target: crate::PageTarget,
+            _text: &str,
+        ) -> Result<(String, String), String> {
+            if let crate::PageTarget::Celebrate { background } = target {
+                self.backgrounds.push(background.map(str::to_string));
+            }
+            Ok((String::new(), String::new()))
+        }
+        fn ding(&mut self, _volume_pct: u64) {}
+        fn open_page(&mut self, _url: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn start_song(&mut self, _path: &std::path::Path, _volume_pct: u64) {}
+        fn prepare_speech(
+            &mut self,
+            _text: &str,
+            _opts: &AnnounceOpts,
+        ) -> Result<std::path::PathBuf, String> {
+            Err("not used".into())
+        }
+        fn play_prepared(&mut self, _path: &std::path::Path, _pct: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn stream_speech(&mut self, _text: &str, _opts: &AnnounceOpts) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn announce_background(spec: &str) -> (Value, PageRecorder) {
+        let args = json!({ "text": "x", "background": spec });
+        let mut effects = PageRecorder::default();
+        let result = announce_with_config(
+            args.as_object().unwrap(),
+            &crate::config::Config::default(),
+            &mut effects,
+        );
+        (result, effects)
+    }
+
+    /// Regression: the MCP path once put the background's name into the page
+    /// where its CSS belongs, so no background ever showed.
+    #[test]
+    fn background_name_or_number_reaches_the_page_as_css() {
+        let css = crate::backgrounds::resolve("aurora").unwrap();
+        for spec in ["aurora", "AURORA", "1"] {
+            let (result, effects) = announce_background(spec);
+            assert_eq!(result["isError"], false, "{spec}");
+            assert_eq!(effects.backgrounds, vec![Some(css.to_string())], "{spec}");
+        }
+    }
+
+    #[test]
+    fn unknown_background_fails_before_any_page() {
+        let (result, effects) = announce_background("nope");
+        assert_eq!(result["isError"], true);
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("unknown background 'nope'"), "{text}");
+        assert!(effects.backgrounds.is_empty());
     }
 }
