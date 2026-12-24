@@ -82,33 +82,64 @@ const AURORA_INNER: &str = r#"
 }"#;
 
 const STARFIELD_INNER: &str = r#"
-.announce-bg { background: radial-gradient(1px 1px at 20% 30%, #fff 50%, transparent 51%), radial-gradient(1px 1px at 70% 60%, #cfe 50%, transparent 51%), radial-gradient(2px 2px at 40% 80%, #fff 50%, transparent 51%), radial-gradient(1px 1px at 90% 20%, #ffe9c4 50%, transparent 51%), radial-gradient(1.5px 1.5px at 10% 70%, #fff 50%, transparent 51%), radial-gradient(1px 1px at 55% 10%, #fff 50%, transparent 51%), #06070f; background-size: 500px 500px; }
-.announce-bg::before {
-  content: ""; position: absolute; inset: -100% 0 0 0; height: 200%;
-  background: inherit; background-size: 500px 500px; opacity: .6;
-  animation: announce-stars 60s linear infinite;
+.announce-bg { background: #070714; }
+.announce-bg::before, .announce-bg::after {
+  content: ""; position: absolute; inset: 0 0 -500px 0;
+  animation: announce-stars 30s linear infinite;
 }
+.announce-bg::before {
+  background:
+    radial-gradient(circle at 40px 60px, rgba(255,255,255,.95) 0 2px, transparent 3px) 0 0/400px 500px,
+    radial-gradient(circle at 170px 210px, rgba(255,255,255,.95) 0 1.5px, transparent 2.5px) 0 0/400px 500px,
+    radial-gradient(circle at 290px 90px, rgba(170,200,255,.95) 0 2px, transparent 3px) 0 0/400px 500px,
+    radial-gradient(circle at 360px 330px, rgba(255,255,255,.95) 0 1.5px, transparent 2.5px) 0 0/400px 500px,
+    radial-gradient(circle at 110px 370px, rgba(255,230,190,.95) 0 2px, transparent 3px) 0 0/400px 500px,
+    radial-gradient(circle at 230px 460px, rgba(255,255,255,.95) 0 1.5px, transparent 2.5px) 0 0/400px 500px;
+}
+.announce-bg::after {
+  background:
+    radial-gradient(circle at 70px 130px, rgba(255,255,255,.75) 0 1px, transparent 2px) 0 0/520px 500px,
+    radial-gradient(circle at 210px 40px, rgba(200,215,255,.8) 0 1px, transparent 2px) 0 0/520px 500px,
+    radial-gradient(circle at 330px 240px, rgba(255,255,255,.75) 0 1px, transparent 2px) 0 0/520px 500px,
+    radial-gradient(circle at 480px 120px, rgba(255,255,255,.75) 0 1px, transparent 2px) 0 0/520px 500px,
+    radial-gradient(circle at 150px 300px, rgba(255,255,255,.75) 0 1px, transparent 2px) 0 0/520px 500px,
+    radial-gradient(circle at 420px 410px, rgba(200,215,255,.8) 0 1px, transparent 2px) 0 0/520px 500px,
+    radial-gradient(circle at 40px 450px, rgba(255,255,255,.75) 0 1px, transparent 2px) 0 0/520px 500px;
+  animation-duration: 55s;
+}
+/* One tile per loop, so the repeat has no visible jump. */
 @keyframes announce-stars {
   from { transform: translateY(0); }
-  to   { transform: translateY(500px); }
+  to   { transform: translateY(-500px); }
 }"#;
 
 const BUBBLES_INNER: &str = r#"
-.announce-bg { background: linear-gradient(180deg, #04223a 0%, #06131f 100%); }
+.announce-bg { background: linear-gradient(180deg, #0a4668 0%, #06202f 100%); }
 .announce-bg::before, .announce-bg::after {
-  content: ""; position: absolute; top: 100%; left: 0; right: 0; height: 100%;
-  background:
-    radial-gradient(circle at 10% 100%, rgba(255,255,255,.35) 0 14px, transparent 15px),
-    radial-gradient(circle at 30% 100%, rgba(160,220,255,.30) 0 22px, transparent 23px),
-    radial-gradient(circle at 52% 100%, rgba(255,255,255,.25) 0 10px, transparent 11px),
-    radial-gradient(circle at 74% 100%, rgba(120,255,220,.30) 0 18px, transparent 19px),
-    radial-gradient(circle at 92% 100%, rgba(255,255,255,.30) 0 12px, transparent 13px);
-  animation: announce-bubbles 12s linear infinite;
+  content: ""; position: absolute; inset: 0 0 -600px 0;
+  animation: announce-bubbles 14s linear infinite;
 }
-.announce-bg::after { animation-duration: 19s; animation-delay: -6s; }
+.announce-bg::before {
+  background:
+    radial-gradient(circle at 90px 120px, rgba(200,240,255,.10) 0 23px, rgba(200,240,255,.65) 24px 26px, transparent 27px) 0 0/540px 600px,
+    radial-gradient(circle at 330px 60px, rgba(255,255,255,.10) 0 11px, rgba(255,255,255,.65) 12px 14px, transparent 15px) 0 0/540px 600px,
+    radial-gradient(circle at 460px 340px, rgba(160,220,255,.10) 0 31px, rgba(160,220,255,.65) 32px 34px, transparent 35px) 0 0/540px 600px,
+    radial-gradient(circle at 210px 430px, rgba(140,255,225,.10) 0 17px, rgba(140,255,225,.65) 18px 20px, transparent 21px) 0 0/540px 600px,
+    radial-gradient(circle at 60px 540px, rgba(255,255,255,.10) 0 9px, rgba(255,255,255,.65) 10px 12px, transparent 13px) 0 0/540px 600px;
+}
+.announce-bg::after {
+  background:
+    radial-gradient(circle at 150px 80px, rgba(255,255,255,.10) 0 7px, rgba(255,255,255,.65) 8px 10px, transparent 11px) 0 0/700px 600px,
+    radial-gradient(circle at 400px 200px, rgba(160,220,255,.10) 0 15px, rgba(160,220,255,.65) 16px 18px, transparent 19px) 0 0/700px 600px,
+    radial-gradient(circle at 620px 460px, rgba(140,255,225,.10) 0 9px, rgba(140,255,225,.65) 10px 12px, transparent 13px) 0 0/700px 600px,
+    radial-gradient(circle at 270px 350px, rgba(255,255,255,.10) 0 5px, rgba(255,255,255,.65) 6px 8px, transparent 9px) 0 0/700px 600px,
+    radial-gradient(circle at 520px 560px, rgba(200,240,255,.10) 0 12px, rgba(200,240,255,.65) 13px 15px, transparent 16px) 0 0/700px 600px;
+  animation-duration: 24s;
+}
+/* One tile per loop, so the repeat has no visible jump. */
 @keyframes announce-bubbles {
   from { transform: translateY(0); }
-  to   { transform: translateY(-200%); }
+  to   { transform: translateY(-600px); }
 }"#;
 
 const CRT_INNER: &str = r#"
@@ -133,21 +164,35 @@ const CRT_INNER: &str = r#"
 }"#;
 
 const CONFETTI_INNER: &str = r#"
-.announce-bg { background: linear-gradient(180deg, #1a0b2e 0%, #101018 100%); }
+.announce-bg { background: linear-gradient(180deg, #2a1150 0%, #14101f 100%); }
 .announce-bg::before, .announce-bg::after {
-  content: ""; position: absolute; top: -100%; left: 0; right: 0; height: 200%;
-  background:
-    linear-gradient(90deg, transparent 0 49%, rgba(255,80,120,.85) 49% 51%, transparent 51%) 5% 0/8px 60px no-repeat,
-    linear-gradient(90deg, transparent 0 49%, rgba(80,220,255,.85) 49% 51%, transparent 51%) 25% 0/8px 80px no-repeat,
-    linear-gradient(90deg, transparent 0 49%, rgba(255,220,80,.85) 49% 51%, transparent 51%) 45% 0/8px 50px no-repeat,
-    linear-gradient(90deg, transparent 0 49%, rgba(120,255,150,.85) 49% 51%, transparent 51%) 65% 0/8px 90px no-repeat,
-    linear-gradient(90deg, transparent 0 49%, rgba(200,120,255,.85) 49% 51%, transparent 51%) 85% 0/8px 70px no-repeat;
-  animation: announce-confetti 6s linear infinite;
+  content: ""; position: absolute; inset: -480px 0 0 0;
+  animation: announce-confetti 7s linear infinite;
 }
-.announce-bg::after { animation-duration: 9s; animation-delay: -3s; }
+.announce-bg::before {
+  background:
+    radial-gradient(6px 11px at 50px 60px, rgb(255,80,120) 92%, transparent) 0 0/440px 480px,
+    radial-gradient(11px 5px at 190px 150px, rgb(80,220,255) 92%, transparent) 0 0/440px 480px,
+    radial-gradient(5px 10px at 320px 40px, rgb(255,220,80) 92%, transparent) 0 0/440px 480px,
+    radial-gradient(10px 6px at 120px 300px, rgb(120,255,150) 92%, transparent) 0 0/440px 480px,
+    radial-gradient(6px 12px at 270px 390px, rgb(200,120,255) 92%, transparent) 0 0/440px 480px,
+    radial-gradient(9px 5px at 380px 250px, rgb(255,150,60) 92%, transparent) 0 0/440px 480px,
+    radial-gradient(8px 5px at 40px 430px, rgb(255,220,80) 92%, transparent) 0 0/440px 480px;
+}
+.announce-bg::after {
+  background:
+    radial-gradient(4px 8px at 90px 110px, rgba(120,255,150,.85) 92%, transparent) 0 0/580px 480px,
+    radial-gradient(8px 4px at 260px 60px, rgba(255,80,120,.85) 92%, transparent) 0 0/580px 480px,
+    radial-gradient(4px 7px at 430px 190px, rgba(80,220,255,.85) 92%, transparent) 0 0/580px 480px,
+    radial-gradient(7px 4px at 170px 280px, rgba(255,220,80,.85) 92%, transparent) 0 0/580px 480px,
+    radial-gradient(4px 8px at 350px 350px, rgba(255,150,60,.85) 92%, transparent) 0 0/580px 480px,
+    radial-gradient(7px 4px at 520px 420px, rgba(200,120,255,.85) 92%, transparent) 0 0/580px 480px;
+  animation-duration: 11s;
+}
+/* One tile per loop, so the repeat has no visible jump. */
 @keyframes announce-confetti {
-  from { transform: translateY(0) rotate(0deg); }
-  to   { transform: translateY(200%) rotate(180deg); }
+  from { transform: translateY(0); }
+  to   { transform: translateY(480px); }
 }"#;
 
 const PULSE_GRID_INNER: &str = r#"
@@ -232,22 +277,32 @@ const WAVES_INNER: &str = r#"
 }"#;
 
 const EMBERS_INNER: &str = r#"
-.announce-bg { background: linear-gradient(180deg, #1c0a04 0%, #0d0503 100%); }
+.announce-bg { background: linear-gradient(0deg, #4a1604 0%, #160703 70%); }
 .announce-bg::before, .announce-bg::after {
-  content: ""; position: absolute; top: 100%; left: 0; right: 0; height: 100%;
-  background:
-    radial-gradient(circle at 12% 100%, rgba(255,140,40,.9) 0 3px, transparent 4px),
-    radial-gradient(circle at 30% 100%, rgba(255,90,20,.8) 0 2px, transparent 3px),
-    radial-gradient(circle at 48% 100%, rgba(255,180,70,.9) 0 4px, transparent 5px),
-    radial-gradient(circle at 66% 100%, rgba(255,110,30,.8) 0 2px, transparent 3px),
-    radial-gradient(circle at 84% 100%, rgba(255,160,50,.9) 0 3px, transparent 4px);
-  animation: announce-embers 9s linear infinite;
+  content: ""; position: absolute; inset: 0 0 -560px 0;
+  animation: announce-embers 11s linear infinite;
 }
-.announce-bg::after { animation-duration: 14s; animation-delay: -5s; }
+.announce-bg::before {
+  background:
+    radial-gradient(circle at 60px 90px, rgb(255,190,90) 0 3px, rgba(255,110,20,.35) 4px, transparent 12px) 0 0/460px 560px,
+    radial-gradient(circle at 240px 220px, rgb(255,140,50) 0 2px, rgba(255,110,20,.35) 3px, transparent 8px) 0 0/460px 560px,
+    radial-gradient(circle at 380px 60px, rgb(255,170,70) 0 4px, rgba(255,110,20,.35) 5px, transparent 16px) 0 0/460px 560px,
+    radial-gradient(circle at 150px 400px, rgb(255,120,40) 0 3px, rgba(255,110,20,.35) 4px, transparent 12px) 0 0/460px 560px,
+    radial-gradient(circle at 330px 480px, rgb(255,200,110) 0 2px, rgba(255,110,20,.35) 3px, transparent 8px) 0 0/460px 560px;
+}
+.announce-bg::after {
+  background:
+    radial-gradient(circle at 110px 160px, rgb(255,150,60) 0 2px, rgba(255,110,20,.35) 3px, transparent 8px) 0 0/600px 560px,
+    radial-gradient(circle at 310px 310px, rgb(255,190,90) 0 2px, rgba(255,110,20,.35) 3px, transparent 8px) 0 0/600px 560px,
+    radial-gradient(circle at 500px 120px, rgb(255,120,40) 0 3px, rgba(255,110,20,.35) 4px, transparent 12px) 0 0/600px 560px,
+    radial-gradient(circle at 430px 470px, rgb(255,150,60) 0 2px, rgba(255,110,20,.35) 3px, transparent 8px) 0 0/600px 560px,
+    radial-gradient(circle at 40px 520px, rgb(255,200,110) 0 2px, rgba(255,110,20,.35) 3px, transparent 8px) 0 0/600px 560px;
+  animation-duration: 18s;
+}
+/* One tile per loop, so the repeat has no visible jump. */
 @keyframes announce-embers {
-  0%   { transform: translateY(0); opacity: 1; }
-  80%  { opacity: 1; }
-  100% { transform: translateY(-220%); opacity: 0; }
+  from { transform: translateY(0); }
+  to   { transform: translateY(-560px); }
 }"#;
 
 #[cfg(test)]

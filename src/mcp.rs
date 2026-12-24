@@ -9,24 +9,31 @@ use std::io::{BufRead, Write};
 
 use serde_json::{Map, Value, json};
 
-use crate::{AnnounceOpts, PageTarget, RealEffects, run_announcement, stop_playback};
+use crate::{AnnounceOpts, PageTarget, RealEffects, run_announcement, stop_playback, themes};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SERVER_NAME: &str = "announce";
 const TOOL_NAME: &str = "announce";
 const STOP_TOOL_NAME: &str = "stop";
+const THEMES_TOOL_NAME: &str = "list_themes";
 
 /// One announce tool definition (name, description, JSON-schema input).
 fn tool_definition() -> Value {
+    let theme_names: Vec<&str> = themes::THEMES.iter().map(|(name, _)| *name).collect();
     json!({
         "name": TOOL_NAME,
-        "description": "Show a message on a freshly opened announcement page in the browser; optionally speak it with Alibaba TTS.",
+        "description": "Show a message on a freshly opened announcement page in the browser: give the text and, if you like, a theme. Optionally speak it with Alibaba TTS.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "text": {
                     "type": "string",
                     "description": "Message to show on the page"
+                },
+                "theme": {
+                    "type": "string",
+                    "enum": theme_names,
+                    "description": "Look of the page. Call list_themes for a description of each. Default: celebration."
                 },
                 "voice": {
                     "type": "boolean",
@@ -43,12 +50,12 @@ fn tool_definition() -> Value {
                 },
                 "background": {
                     "type": "string",
-                    "description": "Animated CSS background: one of aurora, starfield, bubbles, crt, confetti, pulse-grid, plasma, sunburst, waves, embers (or 1-10). Not used with profile."
+                    "description": "Older alternative to theme. Animated CSS background: one of aurora, starfield, bubbles, crt, confetti, pulse-grid, plasma, sunburst, waves, embers (or 1-10). Not used with theme or profile."
                 },
                 "profile": {
                     "type": "string",
                     "enum": ["danger", "celebration", "bubbles", "hourglass", "clock", "split-flap", "melt"],
-                    "description": "Show a built-in profile page instead of the generated announcement page: danger (flames, alarm), celebration (fireworks), bubbles (iridescent floating bubbles), hourglass (sand hourglass), clock (ticking clock), split-flap (split-flap display), melt (melting clock). Omit for the generated page."
+                    "description": "Older alternative to theme. Show a built-in profile page instead of the generated announcement page: danger (flames, alarm), celebration (fireworks), bubbles (iridescent floating bubbles), hourglass (sand hourglass), clock (ticking clock), split-flap (split-flap display), melt (melting clock). Omit for the generated page."
                 }
             },
             "required": ["text"]
@@ -62,6 +69,19 @@ fn stop_tool_definition() -> Value {
     json!({
         "name": STOP_TOOL_NAME,
         "description": "Stop announce playback (background song or streamed voice) by terminating its player processes.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "required": []
+        }
+    })
+}
+
+/// The no-argument `list_themes` tool definition.
+fn themes_tool_definition() -> Value {
+    json!({
+        "name": THEMES_TOOL_NAME,
+        "description": "List the themes the announce tool can show, with a short description of each. Opens nothing.",
         "inputSchema": {
             "type": "object",
             "properties": {},
@@ -115,7 +135,11 @@ pub fn handle_message(msg: &Value) -> Result<Option<Value>, Value> {
         "ping" => Err(result_reply(id, json!({}))),
         "tools/list" => Err(result_reply(
             id,
-            json!({ "tools": [tool_definition(), stop_tool_definition()] }),
+            json!({ "tools": [
+                tool_definition(),
+                stop_tool_definition(),
+                themes_tool_definition()
+            ] }),
         )),
         "tools/call" => match handle_tools_call(obj.get("params")) {
             Ok(result) => Err(result_reply(id, result)),
@@ -141,7 +165,7 @@ pub fn handle_line(line: &str) -> Option<Value> {
     handle_message(&msg).err()
 }
 
-/// tools/call for the `announce` and `stop` tools.
+/// tools/call for the `announce`, `stop` and `list_themes` tools.
 ///
 /// Ok(result) → successful or tool-level-failed call result;
 /// Err((code, message)) → JSON-RPC protocol error (invalid params).
@@ -160,6 +184,10 @@ fn handle_tools_call(params: Option<&Value>) -> Result<Value, (i64, String)> {
                 "isError": false
             }))
         }
+        THEMES_TOOL_NAME => Ok(json!({
+            "content": [{ "type": "text", "text": themes::listing() }],
+            "isError": false
+        })),
         _ => Ok(json!({
             "content": [{ "type": "text", "text": format!("unknown tool: {name}") }],
             "isError": true
@@ -207,6 +235,14 @@ fn handle_announce_call(params: Option<&Value>) -> Result<Value, (i64, String)> 
         }
     };
 
+    let theme = match args.get("theme") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => {
+            return Err((-32602, "Invalid params: theme must be a string".into()));
+        }
+    };
+
     let _voice_id = match args.get("voice_id") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.as_str()),
@@ -229,6 +265,12 @@ fn handle_announce_call(params: Option<&Value>) -> Result<Value, (i64, String)> 
         return Err((
             -32602,
             "Invalid params: background cannot be combined with profile".into(),
+        ));
+    }
+    if theme.is_some() && (profile.is_some() || background.is_some()) {
+        return Err((
+            -32602,
+            "Invalid params: theme cannot be combined with profile or background".into(),
         ));
     }
 
@@ -269,6 +311,14 @@ fn announce_with_config(
         None => None,
     };
     let profile = args.get("profile").and_then(Value::as_str);
+    let (profile, background) = match args.get("theme").and_then(Value::as_str) {
+        Some(spec) => match themes::resolve(spec) {
+            Ok(themes::Theme::Profile(name)) => (Some(name), None),
+            Ok(themes::Theme::Background(css)) => (None, Some(css)),
+            Err(e) => return tool_error(e),
+        },
+        None => (profile, background),
+    };
     let voice_id = args.get("voice_id").and_then(Value::as_str);
     let song_param = args.get("song").and_then(Value::as_str);
 
@@ -361,7 +411,8 @@ mod tests {
     fn tools_list_lists_announce_and_stop_tools() {
         let reply = handle_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
         let tools = reply["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 2);
+        assert_eq!(tools.len(), 3);
+        assert_eq!(tools[2]["name"], "list_themes");
         assert_eq!(tools[0]["name"], "announce");
         let schema = &tools[0]["inputSchema"];
         assert_eq!(schema["type"], "object");
@@ -610,6 +661,7 @@ mod profile_tests {
     #[derive(Default)]
     struct PageRecorder {
         backgrounds: Vec<Option<String>>,
+        profiles: Vec<String>,
     }
     impl crate::Effects for PageRecorder {
         fn page_url(
@@ -617,8 +669,11 @@ mod profile_tests {
             target: crate::PageTarget,
             _text: &str,
         ) -> Result<(String, String), String> {
-            if let crate::PageTarget::Celebrate { background } = target {
-                self.backgrounds.push(background.map(str::to_string));
+            match target {
+                crate::PageTarget::Celebrate { background } => {
+                    self.backgrounds.push(background.map(str::to_string));
+                }
+                crate::PageTarget::Profile { name } => self.profiles.push(name.to_string()),
             }
             Ok((String::new(), String::new()))
         }
@@ -643,7 +698,11 @@ mod profile_tests {
     }
 
     fn announce_background(spec: &str) -> (Value, PageRecorder) {
-        let args = json!({ "text": "x", "background": spec });
+        announce_with("background", spec)
+    }
+
+    fn announce_with(key: &str, spec: &str) -> (Value, PageRecorder) {
+        let args = json!({ "text": "x", key: spec });
         let mut effects = PageRecorder::default();
         let result = announce_with_config(
             args.as_object().unwrap(),
@@ -672,5 +731,52 @@ mod profile_tests {
         let text = result["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("unknown background 'nope'"), "{text}");
         assert!(effects.backgrounds.is_empty());
+    }
+
+    #[test]
+    fn every_listed_theme_opens_exactly_one_page() {
+        for (name, _) in themes::THEMES {
+            let (result, effects) = announce_with("theme", name);
+            assert_eq!(result["isError"], false, "{name}");
+            match themes::resolve(name).unwrap() {
+                themes::Theme::Profile(profile) => {
+                    assert_eq!(effects.profiles, vec![profile.to_string()], "{name}");
+                    assert!(effects.backgrounds.is_empty(), "{name}");
+                }
+                themes::Theme::Background(css) => {
+                    assert_eq!(effects.backgrounds, vec![Some(css.to_string())], "{name}");
+                    assert!(effects.profiles.is_empty(), "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_theme_fails_before_any_page() {
+        let (result, effects) = announce_with("theme", "nope");
+        assert_eq!(result["isError"], true);
+        assert!(effects.backgrounds.is_empty() && effects.profiles.is_empty());
+    }
+
+    #[test]
+    fn theme_cannot_be_mixed_with_the_older_settings() {
+        for other in ["profile", "background"] {
+            let reply = handle_line(&format!(
+                r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"announce","arguments":{{"text":"x","theme":"danger","{other}":"bubbles"}}}}}}"#
+            ))
+            .unwrap();
+            assert_eq!(reply["error"]["code"], -32602, "{other}");
+        }
+    }
+
+    #[test]
+    fn list_themes_names_every_theme() {
+        let reply = handle_line(
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"list_themes"}}"#,
+        )
+        .unwrap();
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+        assert_eq!(text.lines().count(), themes::THEMES.len());
+        assert!(text.contains("bubbles-background: "));
     }
 }

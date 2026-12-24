@@ -11,6 +11,7 @@ mod backgrounds;
 mod config;
 mod doctor;
 mod mcp;
+mod themes;
 
 /// Pop-open ding WAV, played (afplay, detached) every time a page opens.
 /// Embedded at build time (`assets/ding.wav`) — no sidecar install step.
@@ -727,7 +728,7 @@ fn parse_version(v: &str) -> Option<u32> {
 }
 
 /// The known-profile entry matching `name` case-insensitively, if any.
-fn known_profile(name: &str) -> Option<(&str, &[&str; 1])> {
+fn known_profile(name: &str) -> Option<(&'static str, &'static [&'static str; 1])> {
     KNOWN_PROFILES
         .iter()
         .find(|(canonical, _)| canonical.eq_ignore_ascii_case(name))
