@@ -65,14 +65,16 @@ flowchart LR
 
 ## Tools
 
-- `announce` — opens the page. Params: `text`, `background` (10 pure-CSS
-  animated backgrounds: aurora, starfield, bubbles, crt, confetti, pulse-grid,
-  plasma, sunburst, waves, embers), `profile` (themed HTML pages; mutually
-  exclusive with `background`), `voice` (DashScope TTS), `voice_id`
+- `announce` — opens the page. Params: `text`, `theme` (any name from
+  `list_themes`, default `celebration`), `voice` (DashScope TTS), `voice_id`
   (per-call voice id, e.g. `Emily` — does not turn speech on by itself,
   pair with `voice: true`), `song` (per-call background music from the
   song library — overrides the config song; an invalid song fails the call
-  before any page opens).
+  before any page opens). The older `profile` and `background` params still
+  work; they cannot be combined with `theme` or with each other.
+- `list_themes` — lists all 17 themes with a short description of each: the
+  seven profile pages and the ten backgrounds. The bubbles background is
+  called `bubbles-background` here, because `bubbles` is the profile page.
 - `stop` — kills any playback this server started (TTS, ding).
 
 ## Audio first

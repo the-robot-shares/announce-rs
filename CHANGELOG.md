@@ -2,6 +2,8 @@
 
 ## 2026-12-24
 
+MCP: new `list_themes` tool and a single `theme` param on `announce` covering all seven profiles and ten backgrounds. The older `profile` and `background` params still work. Branch `feature/mcp-themes`.
+
 MCP `background` now works: the page got the background's name instead of its CSS, so agents saw the plain celebration page. An unknown background name now fails the call before a page opens. Branch `fix/mcp-backgrounds`.
 
 ## 2026-12-23
