@@ -1,5 +1,9 @@
 # CHANGELOG
 
+## 2026-12-24
+
+MCP `background` now works: the page got the background's name instead of its CSS, so agents saw the plain celebration page. An unknown background name now fails the call before a page opens. Branch `fix/mcp-backgrounds`.
+
 ## 2026-12-23
 
 Default speech model is now `qwen-audio-3.1-tts-flash` with the voice `Ava` (was `qwen3-omni-flash` with `Cherry`, which retires 2027-03-01 and reworded long messages). 15 English voices are verified; plain names work and the `_v3.1` suffix is added for you. Rate-limited requests are retried twice, and speech errors now include the service's message. **If your config sets a `voice` from the old model but no `model`, change the voice or set `model` to `qwen3-omni-flash`.** Branch `feature/ava-voice`.
