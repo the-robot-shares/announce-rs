@@ -72,9 +72,10 @@ flowchart LR
   song library — overrides the config song; an invalid song fails the call
   before any page opens). The older `profile` and `background` params still
   work; they cannot be combined with `theme` or with each other.
-- `list_themes` — lists all 17 themes with a short description of each: the
-  seven profile pages and the ten backgrounds. The bubbles background is
+- `list_themes` — lists all 19 themes with a short description of each: the
+  eight profile pages and the eleven backgrounds. The bubbles background is
   called `bubbles-background` here, because `bubbles` is the profile page.
+  The milady background is `milady-background` for the same reason.
 - `stop` — kills any playback this server started (TTS, ding).
 
 ## Audio first
@@ -94,7 +95,7 @@ default, `qwen3-omni-flash`, reworded it in 3 of 3 runs.
 ## Profiles
 
 `danger`, `celebration` (fireworks), `bubbles`, `hourglass`, `clock`,
-`split-flap`, `melt` — full HTML pages embedded in the binary from
+`split-flap`, `melt`, `milady` (pixel portrait and speech bubble) — full HTML pages embedded in the binary from
 `assets/pages/`, so a fresh clone works out of the box. If a page of the
 same name exists in `~/Downloads/html-message-pages/`, that file wins —
 drop customized pages there to override the built-ins. An old copy left there
@@ -114,8 +115,9 @@ byte-identical across pages when theming new ones.
 
 ## Backgrounds
 
-With `background` set, the celebration page gets one of ten animated CSS
-backgrounds. Fireworks still play on top. Use a name or a number from 1 to 10:
+With `background` set, the celebration page gets one of eleven animated CSS
+backgrounds. Fireworks still play on top. Use a name or a number from 1 to 11
+(`milady` is the pastel pixel field; the full milady page is `--theme milady`):
 
 ![The ten backgrounds: aurora, starfield, bubbles, crt, confetti, pulse-grid, plasma, sunburst, waves and embers](docs/images/backgrounds.png)
 
@@ -226,6 +228,8 @@ announce --text "hello there"           # celebration page, silent
 announce --text "done" --voice          # spoken, default voice
 announce --text "hello" --song "achieved"   # with background music
 announce --background aurora --text "deployed"  # custom background
+announce --theme milady --text "hello"          # milady profile page
+announce --background milady --text "hello"     # milady background on celebration
 announce https://example.com # open a URL (positional args are URLs, not text)
 announce profile bubbles     # pop a themed page (ding included)
 announce stop                # kill playback

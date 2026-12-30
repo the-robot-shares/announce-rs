@@ -4,15 +4,26 @@
 use crate::backgrounds;
 
 /// (theme name, description). Backgrounds keep their own name, except
-/// `bubbles`, which is also a profile.
-pub const THEMES: [(&str, &str); 17] = [
+/// `bubbles` and `milady`, which are also profiles (`bubbles-background`,
+/// `milady-background`).
+pub const THEMES: [(&str, &str); 19] = [
     ("celebration", "fireworks (the default look)"),
-    ("danger", "flames and an alert frame, for failures that need attention now"),
+    (
+        "danger",
+        "flames and an alert frame, for failures that need attention now",
+    ),
     ("bubbles", "iridescent floating bubbles, low-key"),
-    ("hourglass", "sand hourglass, for something that will take a while"),
+    (
+        "hourglass",
+        "sand hourglass, for something that will take a while",
+    ),
     ("clock", "ticking clock"),
     ("split-flap", "airport departure board"),
     ("melt", "melting clock"),
+    (
+        "milady",
+        "pixel milady, speech bubble, announcement on the right",
+    ),
     ("aurora", "fireworks over a purple and blue aurora"),
     ("starfield", "fireworks over drifting stars"),
     ("bubbles-background", "fireworks over soft floating bubbles"),
@@ -23,6 +34,10 @@ pub const THEMES: [(&str, &str); 17] = [
     ("sunburst", "fireworks over radiating gold rays"),
     ("waves", "fireworks over concentric deep-blue waves"),
     ("embers", "fireworks over glowing embers"),
+    (
+        "milady-background",
+        "fireworks over a dark plum field with pastel pixel stars",
+    ),
 ];
 
 /// What a theme name stands for.
@@ -89,7 +104,15 @@ mod tests {
         assert_eq!(resolve(" Split Flap "), Ok(Theme::Profile("split-flap")));
         assert_eq!(resolve("PULSE_GRID"), resolve("pulse-grid"));
         assert_eq!(resolve("bubbles"), Ok(Theme::Profile("bubbles")));
+        assert_eq!(resolve("milady"), Ok(Theme::Profile("milady")));
+        assert!(matches!(
+            resolve("milady-background"),
+            Ok(Theme::Background(_))
+        ));
         let err = resolve("nope").unwrap_err();
-        assert!(err.contains("unknown theme 'nope'") && err.contains("aurora"), "{err}");
+        assert!(
+            err.contains("unknown theme 'nope'") && err.contains("aurora"),
+            "{err}"
+        );
     }
 }

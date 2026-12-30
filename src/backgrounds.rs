@@ -8,23 +8,23 @@
 use std::sync::LazyLock;
 
 /// (id, display name, css) for each background, in CLI/MCP numbering order
-/// (1-10). Assembled once on first use (the CSS shells are formatted at
+/// (1-11). Assembled once on first use (the CSS shells are formatted at
 /// runtime, so a plain `const` table is not possible).
-pub static BACKGROUNDS: LazyLock<Vec<(&'static str, &'static str, String)>> =
-    LazyLock::new(|| {
-        vec![
-            ("aurora", "aurora", wrap(AURORA_INNER)),
-            ("starfield", "starfield", wrap(STARFIELD_INNER)),
-            ("bubbles", "bubbles", wrap(BUBBLES_INNER)),
-            ("crt", "crt", wrap(CRT_INNER)),
-            ("confetti", "confetti", wrap(CONFETTI_INNER)),
-            ("pulse-grid", "pulse-grid", wrap(PULSE_GRID_INNER)),
-            ("plasma", "plasma", wrap(PLASMA_INNER)),
-            ("sunburst", "sunburst", wrap(SUNBURST_INNER)),
-            ("waves", "waves", wrap(WAVES_INNER)),
-            ("embers", "embers", wrap(EMBERS_INNER)),
-        ]
-    });
+pub static BACKGROUNDS: LazyLock<Vec<(&'static str, &'static str, String)>> = LazyLock::new(|| {
+    vec![
+        ("aurora", "aurora", wrap(AURORA_INNER)),
+        ("starfield", "starfield", wrap(STARFIELD_INNER)),
+        ("bubbles", "bubbles", wrap(BUBBLES_INNER)),
+        ("crt", "crt", wrap(CRT_INNER)),
+        ("confetti", "confetti", wrap(CONFETTI_INNER)),
+        ("pulse-grid", "pulse-grid", wrap(PULSE_GRID_INNER)),
+        ("plasma", "plasma", wrap(PLASMA_INNER)),
+        ("sunburst", "sunburst", wrap(SUNBURST_INNER)),
+        ("waves", "waves", wrap(WAVES_INNER)),
+        ("embers", "embers", wrap(EMBERS_INNER)),
+        ("milady", "milady", wrap(MILADY_INNER)),
+    ]
+});
 
 /// Reduce-motion block shared by every background: kill the animation, keep
 /// the static fallback gradient/color.
@@ -40,7 +40,7 @@ pub fn unknown_background_error(spec: &str) -> String {
     )
 }
 
-/// Resolve `<name|1-10>` (case-insensitive) to that background's CSS.
+/// Resolve `<name|1-11>` (case-insensitive) to that background's CSS.
 pub fn resolve(spec: &str) -> Result<&'static str, String> {
     if let Ok(n) = spec.trim().parse::<usize>() {
         if n >= 1 && n <= BACKGROUNDS.len() {
@@ -305,18 +305,44 @@ const EMBERS_INNER: &str = r#"
   to   { transform: translateY(-560px); }
 }"#;
 
+/// Dark plum so the celebration page's light type stays readable, with
+/// pastel pixel stars drifting over it.
+const MILADY_INNER: &str = r#"
+.announce-bg { background:
+  radial-gradient(circle at 18% 22%, rgba(255,170,214,.55) 0 16%, transparent 42%),
+  radial-gradient(circle at 80% 28%, rgba(186,168,255,.50) 0 14%, transparent 40%),
+  radial-gradient(circle at 62% 78%, rgba(140,230,206,.40) 0 16%, transparent 46%),
+  linear-gradient(180deg, #2a1840 0%, #1a1028 100%), #1a1028; }
+.announce-bg::before, .announce-bg::after {
+  content: ""; position: absolute; inset: 0;
+  background:
+    linear-gradient(#ff8ec4, #ff8ec4) 12% 20% / 6px 6px no-repeat,
+    linear-gradient(#fff8fc, #fff8fc) 28% 70% / 4px 4px no-repeat,
+    linear-gradient(#c9b6ff, #c9b6ff) 46% 32% / 6px 6px no-repeat,
+    linear-gradient(#9be7d2, #9be7d2) 70% 62% / 5px 5px no-repeat,
+    linear-gradient(#ffd0e8, #ffd0e8) 84% 18% / 4px 4px no-repeat,
+    linear-gradient(#fff8fc, #fff8fc) 90% 78% / 6px 6px no-repeat;
+  animation: announce-milady 16s ease-in-out infinite alternate;
+}
+.announce-bg::after { animation-duration: 22s; animation-direction: reverse; opacity: .7; }
+@keyframes announce-milady {
+  from { transform: translateY(0); }
+  to   { transform: translateY(-2.5%); }
+}
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashSet;
 
     #[test]
-    fn ten_backgrounds_with_unique_ids_and_names() {
-        assert_eq!(BACKGROUNDS.len(), 10);
+    fn backgrounds_have_unique_ids_and_names() {
+        assert_eq!(BACKGROUNDS.len(), 11);
         let ids: HashSet<&str> = BACKGROUNDS.iter().map(|(id, _, _)| *id).collect();
         let names: HashSet<&str> = BACKGROUNDS.iter().map(|(_, n, _)| *n).collect();
-        assert_eq!(ids.len(), 10);
-        assert_eq!(names.len(), 10);
+        assert_eq!(ids.len(), 11);
+        assert_eq!(names.len(), 11);
     }
 
     #[test]
@@ -326,15 +352,18 @@ mod tests {
         assert!(resolve("Pulse-Grid").is_ok());
         assert!(resolve("1").is_ok());
         assert!(resolve("10").is_ok());
+        assert!(resolve("11").is_ok());
+        assert!(resolve("milady").is_ok());
         assert_eq!(resolve("1").unwrap(), BACKGROUNDS[0].2);
         assert_eq!(resolve("10").unwrap(), BACKGROUNDS[9].2);
+        assert_eq!(resolve("11").unwrap(), BACKGROUNDS[10].2);
         assert_eq!(resolve("crt").unwrap(), BACKGROUNDS[3].2);
     }
 
     #[test]
     fn resolver_rejects_out_of_range_and_unknown() {
         assert!(resolve("0").is_err());
-        assert!(resolve("11").is_err());
+        assert!(resolve("12").is_err());
         let e = resolve("nope").unwrap_err();
         assert!(e.contains("unknown background 'nope'"), "{e}");
         assert!(e.contains("aurora") && e.contains("embers"), "{e}");
@@ -344,11 +373,20 @@ mod tests {
     fn every_css_has_keyframes_and_reduced_motion_and_no_urls() {
         for (id, _, css) in BACKGROUNDS.iter() {
             assert!(css.contains("@keyframes"), "{id}: missing @keyframes");
-            assert!(css.contains("prefers-reduced-motion"), "{id}: missing prefers-reduced-motion");
+            assert!(
+                css.contains("prefers-reduced-motion"),
+                "{id}: missing prefers-reduced-motion"
+            );
             assert!(!css.contains("url("), "{id}: contains url() reference");
             // behind the content + solid fallback color
-            assert!(css.contains("z-index: -1"), "{id}: missing background layer");
-            assert!(css.contains("background-color:"), "{id}: missing fallback color");
+            assert!(
+                css.contains("z-index: -1"),
+                "{id}: missing background layer"
+            );
+            assert!(
+                css.contains("background-color:"),
+                "{id}: missing fallback color"
+            );
             // the celebrate page paints html,body opaque — every background
             // must override that so the layer is visible
             assert!(

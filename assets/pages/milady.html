@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<!--
+  ============================================================================
+  CONTRACT — themed announce page (template: bubbles.html)
+  ============================================================================
+  This page is opened by the announce tooling via a generated redirect page
+  carrying the message in the URL FRAGMENT:
+      milady.html#banner-text=<text>
+  (macOS `open` drops ?query strings on file:// URLs — only the fragment
+  survives. A ?query is accepted too for http(s) usage.)
+
+  WHERE THE TEXT JS LIVES: the single <script> block at the bottom. It reads
+  location.hash, parses banner-text / banner_text (fallback 'Ready!') and
+  sub-text / sub_text (fallback: current timestamp), then renders into
+  #banner. THAT LOGIC IS THE CONTRACT — keep it verbatim when theming.
+
+  WHAT TO SWAP PER THEME (everything else stays):
+    1. <title>
+    2. The theme scene — a pixel portrait of an original milady on the left,
+       a speech bubble reading "attention!", and the announcement to the
+       right of her. Inline shapes only. There is no art file and no image
+       reference anywhere.
+    3. The CSS motion layer — she bobs, blinks, and glances. Pure CSS only,
+       no JS-driven animation, no external requests.
+    4. #banner text color stays ink on the near-white bubble, so the message
+       stays readable.
+
+  REDUCED MOTION: prefers-reduced-motion: reduce stops the bob, blink, and
+  glance. The portrait, bubble, message, and theme label stay put.
+
+  The opener also writes the message into #banner as HTML, so the card
+  still shows the announcement when JavaScript is off. The script replaces
+  that text when JavaScript is on.
+
+  Self-contained single file. Zero external requests.
+  ============================================================================
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>milady</title>
+<style>
+  html,body{margin:0;min-height:100%;background:#f6d5ea;
+    color:#221433;
+    font-family:"Iowan Old Style",Palatino,"Palatino Linotype","Hiragino Mincho ProN","Yu Mincho","MS PMincho","MS PGothic",Georgia,serif}
+  body{overflow:auto}
+
+  .wash{position:fixed;inset:0;z-index:0;
+    background:
+      radial-gradient(42% 36% at 18% 16%, #ffe7f4 0%, transparent 70%),
+      radial-gradient(36% 32% at 86% 12%, #e6e0ff 0%, transparent 68%),
+      radial-gradient(40% 36% at 70% 92%, #d9f6ee 0%, transparent 70%),
+      linear-gradient(165deg, #f8d4e8 0%, #f3e6ff 52%, #e7f7f2 100%)}
+  .grid{position:fixed;inset:0;z-index:1;pointer-events:none;opacity:.35;
+    background:
+      repeating-linear-gradient(0deg, rgba(34,20,51,.07) 0 1px, transparent 1px 8px),
+      repeating-linear-gradient(90deg, rgba(34,20,51,.07) 0 1px, transparent 1px 8px)}
+
+  .stage{position:relative;z-index:3;box-sizing:border-box;
+    min-height:100vh;display:flex;flex-direction:column;
+    align-items:center;justify-content:center;
+    gap:22px;padding:28px 20px}
+
+  .cast{display:flex;align-items:center;justify-content:center;
+    gap:22px;width:min(920px,100%)}
+
+  .portrait{flex:0 0 auto;box-sizing:border-box;width:248px;
+    padding:14px 14px 12px;text-align:center;
+    background:#fff8fc;border:3px solid #221433;
+    box-shadow:7px 7px 0 #221433}
+  .sprite-bob{display:block;animation:bob 2.6s ease-in-out infinite alternate}
+  .sprite{display:block;width:200px;height:auto;margin:0 auto;
+    shape-rendering:crispEdges}
+  .pupils{animation:glance 5.5s ease-in-out infinite}
+  .lid{transform-box:fill-box;transform-origin:center;transform:scaleY(0);
+    animation:blink 4.4s linear infinite}
+  .lid.r{animation-delay:.05s}
+
+  .eyebrow{margin:8px 0 0;font-family:ui-monospace,"Courier New",monospace;
+    font-size:11px;letter-spacing:.16em;text-transform:lowercase;color:#3b2456}
+  h1{margin:0;font-weight:700;font-size:22px;line-height:1.1;
+    letter-spacing:.04em;color:#221433}
+
+  .bubble{position:relative;flex:1 1 380px;box-sizing:border-box;
+    max-width:560px;padding:18px 26px 20px;text-align:left;
+    background:#fff8fc;border:3px solid #221433;border-radius:22px;
+    box-shadow:7px 7px 0 #221433}
+  .bubble::before,.bubble::after{content:"";position:absolute;width:0;height:0}
+  .bubble::before{left:-18px;top:58px;border:12px solid transparent;
+    border-right-color:#221433}
+  .bubble::after{left:-11px;top:62px;border:9px solid transparent;
+    border-right-color:#fff8fc}
+  .call{margin:0 0 8px;font-family:ui-monospace,"Courier New",monospace;
+    font-size:14px;font-weight:700;letter-spacing:.18em;
+    text-transform:lowercase;color:#221433}
+
+  #banner{box-sizing:border-box;width:auto;margin:0;padding:0;
+    text-align:left;font-size:clamp(26px,4vw,46px);font-weight:650;
+    line-height:1.2;color:#221433;background:transparent;border:0;
+    box-shadow:none;white-space:pre-wrap;overflow-wrap:anywhere}
+  #banner .sub{display:block;margin-top:12px;
+    font-family:ui-monospace,"Courier New",monospace;
+    font-size:clamp(12px,1.6vw,15px);font-weight:500;letter-spacing:.04em;
+    color:#3b2456}
+
+  .theme-now{margin:0;font-family:ui-monospace,"Courier New",monospace;
+    font-size:13px;letter-spacing:.08em;color:#3b2456}
+  .theme-now strong{display:inline-block;margin-left:6px;padding:4px 8px;
+    color:#fff8fc;background:#221433}
+
+  @keyframes bob{
+    from{transform:translateY(0)}
+    to{transform:translateY(-8px)}}
+  @keyframes blink{
+    0%,88%,100%{transform:scaleY(0)}
+    92%,96%{transform:scaleY(1)}}
+  @keyframes glance{
+    0%,100%{transform:translate(0,0)}
+    35%{transform:translate(1px,0)}
+    55%{transform:translate(1px,.4px)}
+    75%{transform:translate(0,0)}}
+
+  @media (max-width:720px){
+    .cast{flex-direction:column;gap:26px}
+    .bubble{width:min(560px,100%)}
+    .bubble::before{left:46px;top:-20px;border-right-color:transparent;
+      border-bottom-color:#221433}
+    .bubble::after{left:50px;top:-12px;border-right-color:transparent;
+      border-bottom-color:#fff8fc}
+  }
+  @media (prefers-reduced-motion: reduce){
+    .sprite-bob,.pupils,.lid{animation:none}
+  }
+</style>
+</head>
+<body>
+<div class="wash" aria-hidden="true"></div>
+<div class="grid" aria-hidden="true"></div>
+<div class="stage">
+  <div class="cast">
+    <figure class="portrait">
+      <div class="sprite-bob">
+        <svg class="sprite" viewBox="0 0 32 36" role="img" aria-label="milady">
+          <!-- outline -->
+          <g fill="#221433">
+            <rect x="8" y="0" width="16" height="4"/>
+            <rect x="5" y="2" width="22" height="5"/>
+            <rect x="3" y="5" width="26" height="18"/>
+            <rect x="6" y="21" width="7" height="9"/>
+            <rect x="19" y="21" width="7" height="9"/>
+            <rect x="12" y="26" width="8" height="4"/>
+            <rect x="7" y="29" width="18" height="6"/>
+          </g>
+          <!-- hair -->
+          <g fill="#ff9ec8">
+            <rect x="9" y="1" width="14" height="3"/>
+            <rect x="6" y="3" width="20" height="4"/>
+            <rect x="4" y="6" width="5" height="16"/>
+            <rect x="23" y="6" width="5" height="16"/>
+            <rect x="7" y="22" width="5" height="7"/>
+            <rect x="20" y="22" width="5" height="7"/>
+          </g>
+          <g fill="#ffd0e6">
+            <rect x="12" y="2" width="4" height="2"/>
+            <rect x="6" y="8" width="2" height="6"/>
+            <rect x="24" y="10" width="2" height="5"/>
+          </g>
+          <!-- bangs -->
+          <g fill="#ff9ec8">
+            <rect x="9" y="6" width="14" height="4"/>
+            <rect x="10" y="10" width="3" height="2"/>
+            <rect x="19" y="10" width="3" height="2"/>
+          </g>
+          <!-- face -->
+          <g fill="#ffe8dc">
+            <rect x="11" y="10" width="10" height="14"/>
+            <rect x="10" y="12" width="12" height="10"/>
+          </g>
+          <!-- eyes -->
+          <g fill="#fffdfb">
+            <rect x="10" y="13" width="5" height="5"/>
+            <rect x="17" y="13" width="5" height="5"/>
+          </g>
+          <g class="pupils">
+            <rect x="11" y="14" width="3" height="3" fill="#6d5ef5"/>
+            <rect x="18" y="14" width="3" height="3" fill="#ff6fa0"/>
+            <rect x="12" y="15" width="1" height="2" fill="#221433"/>
+            <rect x="19" y="15" width="1" height="2" fill="#221433"/>
+            <rect x="11" y="14" width="1" height="1" fill="#fffdfb"/>
+            <rect x="18" y="14" width="1" height="1" fill="#fffdfb"/>
+          </g>
+          <g fill="#ffe8dc">
+            <rect class="lid" x="10" y="13" width="5" height="5"/>
+            <rect class="lid r" x="17" y="13" width="5" height="5"/>
+          </g>
+          <!-- blush, nose, mouth -->
+          <rect x="9" y="19" width="2" height="1" fill="#ff8eb4"/>
+          <rect x="21" y="19" width="2" height="1" fill="#ff8eb4"/>
+          <rect x="15" y="18" width="2" height="1" fill="#f3cbbd"/>
+          <rect x="14" y="20" width="4" height="1" fill="#c45b78"/>
+          <!-- neck, white collar, bow -->
+          <rect x="14" y="23" width="4" height="5" fill="#ffe8dc"/>
+          <rect x="9" y="28" width="14" height="5" fill="#fff8fc"/>
+          <rect x="9" y="28" width="14" height="1" fill="#221433"/>
+          <rect x="14" y="29" width="4" height="3" fill="#c9b6ff"/>
+          <rect x="15" y="30" width="2" height="1" fill="#fff8fc"/>
+        </svg>
+      </div>
+      <p class="eyebrow">still online</p>
+      <h1>milady</h1>
+    </figure>
+    <div class="bubble">
+      <p class="call">attention!</p>
+      <div id="banner"></div>
+    </div>
+  </div>
+  <p class="theme-now">theme <strong aria-current="true">milady</strong></p>
+</div>
+<script>
+// Params come from the URL fragment (#banner-text=...) because browsers drop
+// ?query strings on file:// URLs. A ?query is accepted too (http(s) usage).
+const raw = location.hash || location.search;
+const p = new URLSearchParams(raw.replace(/^[?#]/, ''));
+const text = p.get('banner-text') || p.get('banner_text') || 'Ready!';
+const sub = p.get('sub-text') || p.get('sub_text') || new Date().toLocaleString();
+document.getElementById('banner').innerHTML =
+  text.replace(/</g,'&lt;') + '<span class="sub">'+sub.replace(/</g,'&lt;')+'</span>';
+</script>
+</body>
+</html>

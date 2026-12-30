@@ -27,7 +27,7 @@ const STREAM_PLAYER: &str = "ffplay";
 /// (filename, text); files are written byte-identically to a per-process
 /// temp dir on first use. A page found in `~/Downloads/html-message-pages`
 /// still takes precedence, keeping a customized setup in charge.
-const EMBEDDED_PAGES: [(&str, &str); 7] = [
+const EMBEDDED_PAGES: [(&str, &str); 8] = [
     ("danger.html", include_str!("../assets/pages/danger.html")),
     (
         "celebrate.html",
@@ -44,6 +44,7 @@ const EMBEDDED_PAGES: [(&str, &str); 7] = [
         include_str!("../assets/pages/split-flap.html"),
     ),
     ("melt.html", include_str!("../assets/pages/melt.html")),
+    ("milady.html", include_str!("../assets/pages/milady.html")),
 ];
 
 /// ffplay args: hide its window/stats, read raw 24 kHz mono 16-bit PCM from
@@ -76,7 +77,7 @@ fn player_args(volume_pct: u64) -> Vec<String> {
 /// embedded `assets/pages` copies second). `celebration` maps to keyword
 /// `celebrate` because that is how the backing file is actually named;
 /// every other profile's keyword is its own name (backing file `<name>.html`).
-const KNOWN_PROFILES: [(&str, [&str; 1]); 7] = [
+const KNOWN_PROFILES: [(&str, [&str; 1]); 8] = [
     ("danger", ["danger"]),
     ("celebration", ["celebrate"]),
     ("bubbles", ["bubbles"]),
@@ -84,6 +85,7 @@ const KNOWN_PROFILES: [(&str, [&str; 1]); 7] = [
     ("clock", ["clock"]),
     ("split-flap", ["split-flap"]),
     ("melt", ["melt"]),
+    ("milady", ["milady"]),
 ];
 
 /// Resolved voice/audio settings for one announcement: CLI/MCP parameters
@@ -162,8 +164,12 @@ fn voice_warning(voice: bool, voice_id: &str, model: &str) -> Option<String> {
 #[derive(Debug, Clone, Copy)]
 pub enum PageTarget<'a> {
     /// `background` is resolved CSS (`backgrounds::resolve`), not a name.
-    Celebrate { background: Option<&'a str> },
-    Profile { name: &'a str },
+    Celebrate {
+        background: Option<&'a str>,
+    },
+    Profile {
+        name: &'a str,
+    },
 }
 
 /// The side effects of one announcement, injected so unit tests can record
@@ -357,7 +363,7 @@ fn main() -> ExitCode {
         };
     }
 
-    let (text, voice, voice_id, song, background, rest) = match parse_flags(&args) {
+    let (text, voice, voice_id, song, background, theme, rest) = match parse_flags(&args) {
         Ok(parsed) => parsed,
         Err(e) => {
             eprintln!("announce: {e}");
@@ -401,12 +407,48 @@ fn main() -> ExitCode {
 
     let opts = AnnounceOpts::resolve(voice, voice_id.as_deref(), &cfg);
 
-    if let Some(text) = text {
-        return run_text(&text, song_path.as_deref(), background_css, &opts);
-    }
-    if voice {
+    if voice && text.is_none() {
         eprintln!("announce: --voice requires --text \"<message>\"");
         return ExitCode::FAILURE;
+    }
+
+    if let Some(spec) = theme.as_deref() {
+        let resolved = match themes::resolve(spec) {
+            Ok(kind) => kind,
+            Err(e) => {
+                eprintln!("announce: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        return match resolved {
+            themes::Theme::Profile(name) => {
+                if let Some(text) = text.as_deref() {
+                    run_themed_profile(name, text, song_path.as_deref(), &opts)
+                } else {
+                    match run_profile(&["profile".into(), name.to_string()], &cfg) {
+                        Ok(url) => {
+                            println!("{url}");
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => {
+                            eprintln!("announce: {e}");
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
+            }
+            themes::Theme::Background(css) => {
+                let Some(text) = text.as_deref() else {
+                    eprintln!("announce: --theme {spec} needs --text \"<message>\"");
+                    return ExitCode::FAILURE;
+                };
+                run_text(text, song_path.as_deref(), Some(css), &opts)
+            }
+        };
+    }
+
+    if let Some(text) = text {
+        return run_text(&text, song_path.as_deref(), background_css, &opts);
     }
     let url = match rest.first() {
         Some(url) => url.clone(),
@@ -532,11 +574,26 @@ fn profile_text_page_url_in(
     text: &str,
 ) -> Result<(String, String), String> {
     let path = get_profile_in(home, name, None)?;
-    let target = format!("{}#banner-text={}", file_url(&path), percent_encode(text));
+    let raw = fs::read_to_string(&path)
+        .map_err(|e| format!("cannot read profile page {}: {e}", path.display()))?;
+    // The message is in the HTML itself, so the card is readable with
+    // JavaScript off. The contract script still replaces it when JS runs.
+    let rendered = fill_banner(&raw, text);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let rendered_path = env::temp_dir().join(format!(
+        "announce-profile-page-{}-{nanos}.html",
+        std::process::id()
+    ));
+    fs::write(&rendered_path, rendered)
+        .map_err(|e| format!("cannot write temp page {}: {e}", rendered_path.display()))?;
+    let target = format!(
+        "{}#banner-text={}",
+        file_url(&rendered_path),
+        percent_encode(text)
+    );
     let page = env::temp_dir().join(format!(
         "announce-profile-{}-{nanos}.html",
         std::process::id()
@@ -544,6 +601,21 @@ fn profile_text_page_url_in(
     fs::write(&page, redirect_page(&target))
         .map_err(|e| format!("cannot write temp page {}: {e}", page.display()))?;
     Ok((file_url(&page), target))
+}
+
+/// Put `text` in an empty `#banner` element. No-op when the page has no
+/// empty banner (the contract script is the fallback).
+fn fill_banner(html: &str, text: &str) -> String {
+    const EMPTY: &str = "<div id=\"banner\"></div>";
+    let Some(i) = html.find(EMPTY) else {
+        return html.to_string();
+    };
+    let filled = format!("<div id=\"banner\">{}</div>", html_escape(text));
+    let mut out = String::with_capacity(html.len() + filled.len());
+    out.push_str(&html[..i]);
+    out.push_str(&filled);
+    out.push_str(&html[i + EMPTY.len()..]);
+    out
 }
 
 /// Percent-encode everything outside the URL unreserved set, so the text can
@@ -1114,13 +1186,16 @@ fn run_text(
 
 /// Parse `--text <msg>` / `--text=<msg>`, `--voice`, `--voice-id <id>` /
 /// `--voice-id=<id>`, `--song <name>` / `--song=<name>`, and
-/// `--background <name|1-10>` / `--background=<name>` out of the args,
+/// `--background <name|1-11>` / `--background=<name>`, and
+/// `--theme <name>` / `--theme=<name>` out of the args,
 /// returning them plus any leftover positionals (URL path etc.).
 /// `--voice-id` selects the TTS voice but does NOT itself turn speech on.
-/// Positional/flag parse result: (text, voice, voice_id, song, background, rest).
+/// `--theme` and `--background` cannot be combined.
+/// Positional/flag parse result: (text, voice, voice_id, song, background, theme, rest).
 type ParsedFlags = (
     Option<String>,
     bool,
+    Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
@@ -1133,6 +1208,7 @@ fn parse_flags(args: &[String]) -> Result<ParsedFlags, String> {
     let mut voice_id = None;
     let mut song = None;
     let mut background = None;
+    let mut theme = None;
     let mut rest = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -1200,7 +1276,7 @@ fn parse_flags(args: &[String]) -> Result<ParsedFlags, String> {
                     }
                     None => {
                         return Err(
-                            "usage: announce --background <name|1-10> --text \"<message>\"".into(),
+                            "usage: announce --background <name|1-11> --text \"<message>\"".into(),
                         );
                     }
                 }
@@ -1209,13 +1285,57 @@ fn parse_flags(args: &[String]) -> Result<ParsedFlags, String> {
                 background = Some(args[i]["--background=".len()..].to_string());
                 i += 1;
             }
+            "--theme" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => {
+                        theme = Some(v.clone());
+                        i += 1;
+                    }
+                    None => {
+                        return Err("usage: announce --theme <name> [--text \"<message>\"]".into());
+                    }
+                }
+            }
+            _ if args[i].starts_with("--theme=") => {
+                theme = Some(args[i]["--theme=".len()..].to_string());
+                i += 1;
+            }
             _ => {
                 rest.push(args[i].clone());
                 i += 1;
             }
         }
     }
-    Ok((text, voice, voice_id, song, background, rest))
+    if theme.is_some() && background.is_some() {
+        return Err("announce: --background cannot be combined with --theme".into());
+    }
+    Ok((text, voice, voice_id, song, background, theme, rest))
+}
+
+/// `announce --theme <profile> --text "..."` — open that profile page.
+fn run_themed_profile(
+    name: &str,
+    text: &str,
+    song: Option<&Path>,
+    opts: &AnnounceOpts,
+) -> ExitCode {
+    match run_announcement(
+        &mut RealEffects,
+        text,
+        PageTarget::Profile { name },
+        song,
+        opts,
+    ) {
+        Ok(url) => {
+            println!("{url}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("announce: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// Temp copy of the celebration page with `text` (and optionally the CSS of
@@ -2128,7 +2248,7 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let (text, voice, voice_id, song, _, rest) = parse_flags(&a).unwrap();
+        let (text, voice, voice_id, song, _, _, rest) = parse_flags(&a).unwrap();
         assert_eq!(text.as_deref(), Some("hi there"));
         assert!(voice);
         assert!(voice_id.is_none());
@@ -2139,14 +2259,14 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let (text, voice, _, song, _, rest) = parse_flags(&a).unwrap();
+        let (text, voice, _, song, _, _, rest) = parse_flags(&a).unwrap();
         assert_eq!(text.as_deref(), Some("eq form"));
         assert!(!voice);
         assert!(song.is_none());
         assert_eq!(rest, vec!["some/path".to_string()]);
 
         let a: Vec<String> = ["--voice"].iter().map(|s| s.to_string()).collect();
-        let (text, voice, _, _, _, _) = parse_flags(&a).unwrap();
+        let (text, voice, _, _, _, _, _) = parse_flags(&a).unwrap();
         assert!(text.is_none());
         assert!(voice);
 
@@ -2155,7 +2275,7 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let (text, voice, voice_id, _, _, _) = parse_flags(&a).unwrap();
+        let (text, voice, voice_id, _, _, _, _) = parse_flags(&a).unwrap();
         assert_eq!(text.as_deref(), Some("hi"));
         assert!(!voice);
         assert_eq!(voice_id.as_deref(), Some("Ethan"));
@@ -2164,7 +2284,7 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let (_, voice, voice_id, _, _, _) = parse_flags(&a).unwrap();
+        let (_, voice, voice_id, _, _, _, _) = parse_flags(&a).unwrap();
         assert!(voice);
         assert_eq!(voice_id.as_deref(), Some("Ava"));
 
@@ -2175,7 +2295,7 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let (text, voice, _, song, _, rest) = parse_flags(&a).unwrap();
+        let (text, voice, _, song, _, _, rest) = parse_flags(&a).unwrap();
         assert_eq!(text.as_deref(), Some("go"));
         assert!(!voice);
         assert_eq!(song.as_deref(), Some("bubblegum-bolt"));
@@ -2185,7 +2305,7 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let (_, _, _, song, _, _) = parse_flags(&a).unwrap();
+        let (_, _, _, song, _, _, _) = parse_flags(&a).unwrap();
         assert_eq!(song.as_deref(), Some("/tmp/x.mp3"));
 
         let a: Vec<String> = ["--song"].iter().map(|s| s.to_string()).collect();
@@ -2195,7 +2315,7 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let (text, _, _, _, background, rest) = parse_flags(&a).unwrap();
+        let (text, _, _, _, background, _, rest) = parse_flags(&a).unwrap();
         assert_eq!(text.as_deref(), Some("hi"));
         assert_eq!(background.as_deref(), Some("aurora"));
         assert!(rest.is_empty());
@@ -2204,10 +2324,35 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let (_, _, _, _, background, _) = parse_flags(&a).unwrap();
+        let (_, _, _, _, background, _, _) = parse_flags(&a).unwrap();
         assert_eq!(background.as_deref(), Some("3"));
 
         let a: Vec<String> = ["--background"].iter().map(|s| s.to_string()).collect();
+        assert!(parse_flags(&a).is_err());
+
+        let a: Vec<String> = ["--theme", "milady", "--text", "hi"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (text, _, _, _, background, theme, _) = parse_flags(&a).unwrap();
+        assert_eq!(text.as_deref(), Some("hi"));
+        assert!(background.is_none());
+        assert_eq!(theme.as_deref(), Some("milady"));
+
+        let a: Vec<String> = ["--theme=starfield"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (_, _, _, _, _, theme, _) = parse_flags(&a).unwrap();
+        assert_eq!(theme.as_deref(), Some("starfield"));
+
+        let a: Vec<String> = ["--theme", "milady", "--background", "aurora"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(parse_flags(&a).unwrap_err().contains("cannot be combined"));
+
+        let a: Vec<String> = ["--theme"].iter().map(|s| s.to_string()).collect();
         assert!(parse_flags(&a).is_err());
     }
 
@@ -2334,7 +2479,10 @@ mod tests {
 
         opts.voice_id = "Cherry".into();
         let err = prepare_speech_wav(text, &opts).unwrap_err();
-        assert!(err.contains("Cherry") && err.contains("InvalidParameter"), "{err}");
+        assert!(
+            err.contains("Cherry") && err.contains("InvalidParameter"),
+            "{err}"
+        );
 
         // The plus model works with its own default voice.
         opts.model = "qwen-audio-3.1-tts-plus".into();
@@ -2369,7 +2517,10 @@ mod tests {
             service_error(r#"{"error":{"code":"limit","message":"slow down"}}"#),
             Some("limit: slow down".into())
         );
-        assert_eq!(service_error(r#"{"output":{"audio":{"data":"aGk="}}}"#), None);
+        assert_eq!(
+            service_error(r#"{"output":{"audio":{"data":"aGk="}}}"#),
+            None
+        );
         assert_eq!(service_error(r#"{"choices":[],"error":null}"#), None);
         // HTTP error bodies: an SSE event, or JSON spread over lines
         for body in [
@@ -2919,10 +3070,7 @@ mod tests {
         assert!(voice_warning(true, "Ava", config::DEFAULT_TTS_MODEL).is_none());
         // Speech on, unknown voice, default model: warn, and name the model.
         let w = voice_warning(true, "Totally-Bogus", config::DEFAULT_TTS_MODEL).unwrap();
-        assert!(
-            w.contains("not in the verified voice list"),
-            "warning: {w}"
-        );
+        assert!(w.contains("not in the verified voice list"), "warning: {w}");
         assert!(w.contains("Totally-Bogus"), "warning: {w}");
         // Another model: the known-voice list does not apply — say it cannot
         // be checked, never imply the voice is wrong (even a known voice).
@@ -3108,6 +3256,28 @@ mod portability_tests {
                 "{name}: banner-text script block missing"
             );
         }
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// The announcement text is in the HTML, so the card is readable with
+    /// JavaScript off. Markup in the message is escaped.
+    #[test]
+    fn milady_message_is_in_the_html() {
+        let home = fresh_home("milady");
+        let (_open, report) = profile_text_page_url_in(&home, "milady", "PASTEL <hi>").unwrap();
+        let file = report.split('#').next().unwrap();
+        let html = fs::read_to_string(url_path(file)).unwrap();
+        assert!(
+            html.contains("<div id=\"banner\">PASTEL &lt;hi&gt;</div>"),
+            "message was not written into the banner: {html}"
+        );
+        assert!(html.contains("prefers-reduced-motion"), "{html}");
+        assert!(
+            !html.contains("url("),
+            "milady page must not request a file"
+        );
+        assert!(html.contains("<h1>milady</h1>"));
+        assert!(html.contains("aria-current=\"true\">milady</strong>"));
         fs::remove_dir_all(&home).unwrap();
     }
 
