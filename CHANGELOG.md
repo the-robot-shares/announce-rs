@@ -1,5 +1,9 @@
 # CHANGELOG
 
+## 2026-12-30
+
+`milady` profile page: pastel wash, pixel stars, serif header, message card, and a theme label. Registered in the theme list (`announce --theme milady`, MCP `theme` / `profile`). The message is written into the page HTML, so the card is readable with JavaScript off. `milady` is also background 11 (`announce --background milady`); in the theme list that look is `milady-background`, because `milady` is the profile.
+
 ## 2026-12-24
 
 MCP: new `list_themes` tool and a single `theme` param on `announce` covering all seven profiles and ten backgrounds. The older `profile` and `background` params still work. Branch `feature/mcp-themes`.

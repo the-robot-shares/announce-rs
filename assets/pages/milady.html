@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<!--
+  ============================================================================
+  CONTRACT — themed announce page (template: bubbles.html)
+  ============================================================================
+  This page is opened by the announce tooling via a generated redirect page
+  carrying the message in the URL FRAGMENT:
+      milady.html#banner-text=<text>
+  (macOS `open` drops ?query strings on file:// URLs — only the fragment
+  survives. A ?query is accepted too for http(s) usage.)
+
+  WHERE THE TEXT JS LIVES: the single <script> block at the bottom. It reads
+  location.hash, parses banner-text / banner_text (fallback 'Ready!') and
+  sub-text / sub_text (fallback: current timestamp), then renders into
+  #banner. THAT LOGIC IS THE CONTRACT — keep it verbatim when theming.
+
+  WHAT TO SWAP PER THEME (everything else stays):
+    1. <title>
+    2. The theme scene — this page is FULLY RENDERED: a pastel wash, a
+       pixel grid, drifting pixel stars, a serif header, the message card,
+       and a theme label. There is no art file and no image reference
+       anywhere. The theme swap is pure CSS.
+    3. The CSS motion layer (pixel drift) — pure CSS only, no JS-driven
+       animation, no external requests.
+    4. #banner text color / background tints to match the scene palette.
+       Ink on a near-white card, so the message stays readable.
+
+  REDUCED MOTION: prefers-reduced-motion: reduce stops the drift. The wash,
+  grid, stars, header, card and theme label stay put — never a blank page.
+
+  The opener also writes the message into #banner as HTML, so the card
+  still shows the announcement when JavaScript is off. The script replaces
+  that text when JavaScript is on.
+
+  Self-contained single file. Zero external requests.
+  ============================================================================
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>milady</title>
+<style>
+  html,body{margin:0;min-height:100%;background:#f7d7ea;
+    color:#221433;
+    font-family:"Iowan Old Style",Palatino,"Palatino Linotype","Hiragino Mincho ProN","Yu Mincho","MS PMincho","MS PGothic",Georgia,serif}
+  body{overflow:auto}
+
+  .wash{position:fixed;inset:0;z-index:0;
+    background:
+      radial-gradient(50% 40% at 12% 10%, #ffe4f3 0%, transparent 70%),
+      radial-gradient(45% 40% at 90% 18%, #e4dcff 0%, transparent 68%),
+      radial-gradient(50% 45% at 70% 90%, #d8f7ee 0%, transparent 70%),
+      linear-gradient(165deg, #f8d5e8 0%, #f3e7ff 48%, #e5f8f1 100%)}
+  .grid{position:fixed;inset:0;z-index:1;pointer-events:none;opacity:.45;
+    background:
+      repeating-linear-gradient(0deg, rgba(34,20,51,.08) 0 1px, transparent 1px 8px),
+      repeating-linear-gradient(90deg, rgba(34,20,51,.08) 0 1px, transparent 1px 8px)}
+
+  .pixels{position:fixed;inset:0;z-index:2;pointer-events:none}
+  .px{position:absolute;width:8px;height:8px;background:#221433;
+    box-shadow:8px 0 0 #ff8ec4, 0 8px 0 #9be7d2, 8px 8px 0 #c9b6ff;
+    animation:drift 14s ease-in-out infinite alternate}
+  .px.a{top:12%;left:8%}
+  .px.b{top:22%;right:10%;animation-duration:18s;background:#ff8ec4;
+    box-shadow:8px 0 0 #221433, 0 8px 0 #c9b6ff, 8px 8px 0 #9be7d2}
+  .px.c{bottom:16%;left:14%;animation-duration:16s;background:#9be7d2;
+    box-shadow:8px 0 0 #c9b6ff, 0 8px 0 #221433, 8px 8px 0 #ff8ec4}
+  .px.d{bottom:20%;right:12%;animation-duration:20s}
+  @keyframes drift{
+    from{transform:translate3d(0,0,0)}
+    to{transform:translate3d(0,-14px,0)}}
+
+  .stage{position:relative;z-index:3;box-sizing:border-box;
+    min-height:100vh;display:flex;flex-direction:column;
+    align-items:center;justify-content:center;
+    gap:18px;padding:32px 20px}
+
+  header{text-align:center}
+  .eyebrow{margin:0 0 6px;font-family:ui-monospace,"Courier New",monospace;
+    font-size:13px;letter-spacing:.16em;text-transform:lowercase;
+    color:#3b2456}
+  h1{margin:0;font-weight:700;font-size:clamp(40px,8vw,84px);line-height:.9;
+    letter-spacing:-.03em;color:#221433}
+
+  #banner{box-sizing:border-box;width:min(640px,92vw);
+    margin:0;padding:22px 26px;text-align:center;
+    font-size:clamp(22px,4vw,40px);font-weight:650;line-height:1.3;
+    color:#221433;background:#fff8fc;
+    border:3px solid #221433;border-radius:18px;
+    box-shadow:7px 7px 0 #221433;
+    white-space:pre-wrap;overflow-wrap:anywhere}
+  #banner .sub{display:block;margin-top:12px;
+    font-family:ui-monospace,"Courier New",monospace;
+    font-size:clamp(12px,1.6vw,15px);font-weight:500;letter-spacing:.04em;
+    color:#3b2456}
+
+  .theme-now{margin:0;font-family:ui-monospace,"Courier New",monospace;
+    font-size:13px;letter-spacing:.08em;color:#3b2456}
+  .theme-now strong{display:inline-block;margin-left:6px;padding:4px 8px;
+    color:#fff8fc;background:#221433}
+
+  @media (prefers-reduced-motion: reduce){
+    .px{animation:none}
+  }
+</style>
+</head>
+<body>
+<div class="wash" aria-hidden="true"></div>
+<div class="grid" aria-hidden="true"></div>
+<div class="pixels" aria-hidden="true">
+  <span class="px a"></span>
+  <span class="px b"></span>
+  <span class="px c"></span>
+  <span class="px d"></span>
+</div>
+<div class="stage">
+  <header>
+    <p class="eyebrow">still online</p>
+    <h1>milady</h1>
+  </header>
+  <div id="banner"></div>
+  <p class="theme-now">theme <strong aria-current="true">milady</strong></p>
+</div>
+<script>
+// Params come from the URL fragment (#banner-text=...) because browsers drop
+// ?query strings on file:// URLs. A ?query is accepted too (http(s) usage).
+const raw = location.hash || location.search;
+const p = new URLSearchParams(raw.replace(/^[?#]/, ''));
+const text = p.get('banner-text') || p.get('banner_text') || 'Ready!';
+const sub = p.get('sub-text') || p.get('sub_text') || new Date().toLocaleString();
+document.getElementById('banner').innerHTML =
+  text.replace(/</g,'&lt;') + '<span class="sub">'+sub.replace(/</g,'&lt;')+'</span>';
+</script>
+</body>
+</html>

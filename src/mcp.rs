@@ -50,12 +50,12 @@ fn tool_definition() -> Value {
                 },
                 "background": {
                     "type": "string",
-                    "description": "Older alternative to theme. Animated CSS background: one of aurora, starfield, bubbles, crt, confetti, pulse-grid, plasma, sunburst, waves, embers (or 1-10). Not used with theme or profile."
+                    "description": "Older alternative to theme. Animated CSS background: one of aurora, starfield, bubbles, crt, confetti, pulse-grid, plasma, sunburst, waves, embers, milady (or 1-11). Not used with theme or profile."
                 },
                 "profile": {
                     "type": "string",
-                    "enum": ["danger", "celebration", "bubbles", "hourglass", "clock", "split-flap", "melt"],
-                    "description": "Older alternative to theme. Show a built-in profile page instead of the generated announcement page: danger (flames, alarm), celebration (fireworks), bubbles (iridescent floating bubbles), hourglass (sand hourglass), clock (ticking clock), split-flap (split-flap display), melt (melting clock). Omit for the generated page."
+                    "enum": ["danger", "celebration", "bubbles", "hourglass", "clock", "split-flap", "melt", "milady"],
+                    "description": "Older alternative to theme. Show a built-in profile page instead of the generated announcement page: danger (flames, alarm), celebration (fireworks), bubbles (iridescent floating bubbles), hourglass (sand hourglass), clock (ticking clock), split-flap (split-flap display), melt (melting clock), milady (pastel pixel card). Omit for the generated page."
                 }
             },
             "required": ["text"]
@@ -324,11 +324,12 @@ fn announce_with_config(
 
     let song_spec = song_param.map(str::to_string).or_else(|| cfg.song.clone());
     let song_path = match song_spec.as_deref() {
-        Some(s) => match crate::song_library_dir(cfg).and_then(|lib| crate::resolve_song(s, &lib))
-        {
-            Ok(p) => Some(p),
-            Err(e) => return tool_error(e),
-        },
+        Some(s) => {
+            match crate::song_library_dir(cfg).and_then(|lib| crate::resolve_song(s, &lib)) {
+                Ok(p) => Some(p),
+                Err(e) => return tool_error(e),
+            }
+        }
         None => None,
     };
     let opts = AnnounceOpts::resolve(voice, voice_id, cfg);
@@ -633,7 +634,8 @@ mod profile_tests {
                 "hourglass",
                 "clock",
                 "split-flap",
-                "melt"
+                "melt",
+                "milady"
             ])
         );
         assert_eq!(schema["required"], json!(["text"]));
