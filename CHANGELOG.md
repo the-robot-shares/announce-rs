@@ -2,7 +2,7 @@
 
 ## 2026-12-30
 
-`milady` profile page: pastel wash, pixel stars, serif header, message card, and a theme label. Registered in the theme list (`announce --theme milady`, MCP `theme` / `profile`). The message is written into the page HTML, so the card is readable with JavaScript off. `milady` is also background 11 (`announce --background milady`); in the theme list that look is `milady-background`, because `milady` is the profile.
+`milady` profile page: an original pixel portrait on the left, a speech bubble reading "attention!", and the announcement to the right. She bobs, blinks, and glances; reduced motion holds a still frame. Registered in the theme list (`announce --theme milady`, MCP `theme` / `profile`). The message is written into the page HTML, so the bubble is readable with JavaScript off. `milady` is also background 11 (`announce --background milady`); in the theme list that look is `milady-background`, because `milady` is the profile.
 
 ## 2026-12-24
 

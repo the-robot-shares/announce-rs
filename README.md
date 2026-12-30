@@ -95,7 +95,7 @@ default, `qwen3-omni-flash`, reworded it in 3 of 3 runs.
 ## Profiles
 
 `danger`, `celebration` (fireworks), `bubbles`, `hourglass`, `clock`,
-`split-flap`, `melt`, `milady` (pastel pixel card) — full HTML pages embedded in the binary from
+`split-flap`, `melt`, `milady` (pixel portrait and speech bubble) — full HTML pages embedded in the binary from
 `assets/pages/`, so a fresh clone works out of the box. If a page of the
 same name exists in `~/Downloads/html-message-pages/`, that file wins —
 drop customized pages there to override the built-ins. An old copy left there

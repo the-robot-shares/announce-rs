@@ -55,7 +55,7 @@ fn tool_definition() -> Value {
                 "profile": {
                     "type": "string",
                     "enum": ["danger", "celebration", "bubbles", "hourglass", "clock", "split-flap", "melt", "milady"],
-                    "description": "Older alternative to theme. Show a built-in profile page instead of the generated announcement page: danger (flames, alarm), celebration (fireworks), bubbles (iridescent floating bubbles), hourglass (sand hourglass), clock (ticking clock), split-flap (split-flap display), melt (melting clock), milady (pastel pixel card). Omit for the generated page."
+                    "description": "Older alternative to theme. Show a built-in profile page instead of the generated announcement page: danger (flames, alarm), celebration (fireworks), bubbles (iridescent floating bubbles), hourglass (sand hourglass), clock (ticking clock), split-flap (split-flap display), melt (melting clock), milady (pixel portrait, speech bubble). Omit for the generated page."
                 }
             },
             "required": ["text"]

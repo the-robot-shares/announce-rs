@@ -22,7 +22,7 @@ pub const THEMES: [(&str, &str); 19] = [
     ("melt", "melting clock"),
     (
         "milady",
-        "pastel pixel card, serif header, the milady announcer",
+        "pixel milady, speech bubble, announcement on the right",
     ),
     ("aurora", "fireworks over a purple and blue aurora"),
     ("starfield", "fireworks over drifting stars"),
