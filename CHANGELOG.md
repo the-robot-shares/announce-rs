@@ -1,5 +1,9 @@
 # CHANGELOG
 
+## 2026-12-31
+
+New `announce phone --msg|--call --to <number> --text "..."`: texts or calls a number through your own Twilio account. A text Twilio refuses falls back to Messages on macOS. Branch `feature/phone`.
+
 ## 2026-12-24
 
 MCP: new `list_themes` tool and a single `theme` param on `announce` covering all seven profiles and ten backgrounds. The older `profile` and `background` params still work. Branch `feature/mcp-themes`.

@@ -11,6 +11,7 @@ mod backgrounds;
 mod config;
 mod doctor;
 mod mcp;
+mod phone;
 mod themes;
 
 /// Pop-open ding WAV, played (afplay, detached) every time a page opens.
@@ -162,8 +163,12 @@ fn voice_warning(voice: bool, voice_id: &str, model: &str) -> Option<String> {
 #[derive(Debug, Clone, Copy)]
 pub enum PageTarget<'a> {
     /// `background` is resolved CSS (`backgrounds::resolve`), not a name.
-    Celebrate { background: Option<&'a str> },
-    Profile { name: &'a str },
+    Celebrate {
+        background: Option<&'a str>,
+    },
+    Profile {
+        name: &'a str,
+    },
 }
 
 /// The side effects of one announcement, injected so unit tests can record
@@ -320,6 +325,10 @@ fn main() -> ExitCode {
 
     if args.first().map(String::as_str) == Some("mcp") {
         return ExitCode::from(mcp::run() as u8);
+    }
+
+    if args.first().map(String::as_str) == Some("phone") {
+        return ExitCode::from(phone::run(&args[1..]) as u8);
     }
 
     if args.first().map(String::as_str) == Some("stop") {
@@ -2334,7 +2343,10 @@ mod tests {
 
         opts.voice_id = "Cherry".into();
         let err = prepare_speech_wav(text, &opts).unwrap_err();
-        assert!(err.contains("Cherry") && err.contains("InvalidParameter"), "{err}");
+        assert!(
+            err.contains("Cherry") && err.contains("InvalidParameter"),
+            "{err}"
+        );
 
         // The plus model works with its own default voice.
         opts.model = "qwen-audio-3.1-tts-plus".into();
@@ -2369,7 +2381,10 @@ mod tests {
             service_error(r#"{"error":{"code":"limit","message":"slow down"}}"#),
             Some("limit: slow down".into())
         );
-        assert_eq!(service_error(r#"{"output":{"audio":{"data":"aGk="}}}"#), None);
+        assert_eq!(
+            service_error(r#"{"output":{"audio":{"data":"aGk="}}}"#),
+            None
+        );
         assert_eq!(service_error(r#"{"choices":[],"error":null}"#), None);
         // HTTP error bodies: an SSE event, or JSON spread over lines
         for body in [
@@ -2919,10 +2934,7 @@ mod tests {
         assert!(voice_warning(true, "Ava", config::DEFAULT_TTS_MODEL).is_none());
         // Speech on, unknown voice, default model: warn, and name the model.
         let w = voice_warning(true, "Totally-Bogus", config::DEFAULT_TTS_MODEL).unwrap();
-        assert!(
-            w.contains("not in the verified voice list"),
-            "warning: {w}"
-        );
+        assert!(w.contains("not in the verified voice list"), "warning: {w}");
         assert!(w.contains("Totally-Bogus"), "warning: {w}");
         // Another model: the known-voice list does not apply — say it cannot
         // be checked, never imply the voice is wrong (even a known voice).
