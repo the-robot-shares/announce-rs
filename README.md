@@ -37,6 +37,20 @@ registration.
 - Optional background songs: .mp3 files in a song library directory
   (default `~/Music/announce-songs`, configurable — see Config).
 
+## Text or call a phone
+
+```
+announce phone --msg  --to +15551234567 --text "The build failed"
+announce phone --call --to +15551234567 --text "The build failed"
+```
+
+`--call` reads the message aloud twice. Add `--dry-run` to see what would be
+sent. This uses your own Twilio account: set `TWILIO_ACCOUNT_SID` and
+`TWILIO_AUTH_TOKEN` (or `TWILIO_API_KEY` and `TWILIO_API_SECRET`), and
+`TWILIO_FROM` if you have more than one number. `ANNOUNCE_PHONE_TO` is used when
+`--to` is missing. If Twilio refuses a text, the command fails; set `ANNOUNCE_MESSAGES_FALLBACK=1` to try the macOS Messages app instead. The
+message text goes to Twilio, and calls and texts cost money.
+
 ## How it works
 
 ```mermaid
