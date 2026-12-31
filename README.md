@@ -48,7 +48,7 @@ announce phone --call --to +15551234567 --text "The build failed"
 sent. This uses your own Twilio account: set `TWILIO_ACCOUNT_SID` and
 `TWILIO_AUTH_TOKEN` (or `TWILIO_API_KEY` and `TWILIO_API_SECRET`), and
 `TWILIO_FROM` if you have more than one number. `ANNOUNCE_PHONE_TO` is used when
-`--to` is missing. If Twilio refuses a text, macOS tries the Messages app. The
+`--to` is missing. If Twilio refuses a text, the command fails; set `ANNOUNCE_MESSAGES_FALLBACK=1` to try the macOS Messages app instead. The
 message text goes to Twilio, and calls and texts cost money.
 
 ## How it works

@@ -1,8 +1,9 @@
 //! `announce phone` — text or call a phone number.
 //!
 //! Twilio does the work. A text that Twilio refuses (many accounts may not text
-//! every country) falls back to Messages on macOS, which can relay through an
-//! iPhone. Credentials come from the environment and are never printed:
+//! every country) is an error. Set `ANNOUNCE_MESSAGES_FALLBACK=1` to try Messages
+//! on macOS instead; that sends from the owner's own number, so replies do not
+//! come back here. Credentials come from the environment and are never printed:
 //! `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN` (or `TWILIO_API_KEY` and
 //! `TWILIO_API_SECRET`), and optionally `TWILIO_FROM`. `ANNOUNCE_PHONE_TO` is
 //! the number used when `--to` is missing.
@@ -262,8 +263,10 @@ pub fn run(args: &[String]) -> i32 {
         .and_then(|t| t.deliver(&req))
         .map(|s| format!("twilio: {s}"));
     if let (Err(e), Mode::Msg) = (&result, req.mode) {
-        eprintln!("announce: twilio: {e}; trying Messages");
-        result = via_messages(&req.to, &req.text);
+        if std::env::var("ANNOUNCE_MESSAGES_FALLBACK").as_deref() == Ok("1") {
+            eprintln!("announce: twilio: {e}; trying Messages");
+            result = via_messages(&req.to, &req.text);
+        }
     }
     match result {
         Ok(s) => {
